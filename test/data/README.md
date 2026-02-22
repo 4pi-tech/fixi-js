@@ -1,0 +1,27 @@
+# Fixture Data
+
+This directory contains a compact, representative set of real-world FITS/XISF files for local development and conformance testing.
+
+## Provenance
+
+All fixtures were copied from local source files under:
+
+- `/Users/onekiloparsec/data/`
+
+## Selection policy
+
+- Prefer small files for fast tests.
+- Include at least one raw FITS image, one `.fts` variant, compressed FITS samples, and one XISF sample.
+- Keep hashes to detect accidental fixture drift.
+
+## Fixture manifest
+
+| File | Kind | Size (bytes) | SHA256 |
+|---|---:|---:|---|
+| `fits/U10320.fits` | fits | 14400 | `b8c418e932319971f1d1863bfbc3cd463eeafbbb7947f08527b63445e4366f50` |
+| `fits/arc001.fts` | fits | 23040 | `e9d9ca1fccc5c29bfa2f851866564e4b37698676b9e0865a4ed3fa21dae2225b` |
+| `fits/M31.fits` | fits | 43200 | `6fa2bdb70fc3cedb02bb80cb03eeae6e85de4e875a9d52d670e5e0d88daaef3d` |
+| `fits/WFPC2ASSNu5780205bx.fits` | fits | 63360 | `9851bc2bf9a42008ea606ec532d04900b60865daaff2f233e5c8565dac56ad5f` |
+| `compressed/V10320.fits.gz` | gzip | 7503 | `3a1617398519f5c5c5f5f93172ef75cacfcd0cf9a0f9e36daedd1be2c642b380` |
+| `compressed/W10320.fits.bz2` | bzip2 | 7816 | `3874ae271ca2d1cdb85d1f5310c6a0d774403c2b11e5efc8c3f89e5e65598ccd` |
+| `xisf/MasterDark480s2x2.xisf` | xisf | 16961792 | `73bb5e0e4090f889b57635c7eaa9fbd0987b6950308e096cb1166464fd089d03` |

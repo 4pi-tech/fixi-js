@@ -1,0 +1,73 @@
+namespace FixiRuntime {
+  export function install(Fixi: any): void {
+    Fixi.configureForJS9 = function configureForJS9(adapter: any, cfg: any): any {
+      let normalized;
+      let compliance;
+
+      if (!adapter || typeof adapter !== 'object') {
+        throw new Error('Fixi.configureForJS9() requires an adapter object');
+      }
+
+      cfg = cfg || {};
+      normalized = Fixi.buildJS9Options(cfg.globalOpts || {}, cfg.userFits || null);
+
+      adapter.options = adapter.options || {};
+      adapter.options.extlist = normalized.extlist;
+      adapter.options.table = normalized.table;
+      adapter.options.image = normalized.image;
+      adapter.options.binMode = cfg.globalOpts && cfg.globalOpts.binMode ? cfg.globalOpts.binMode : 's';
+
+      compliance = cfg.fitsCompliance;
+      if (!compliance && cfg.globalOpts) {
+        compliance = cfg.globalOpts.fitsCompliance;
+      }
+
+      adapter.options.fitsCompliance = FixiCore.normalizeComplianceMode(
+        Fixi,
+        compliance || Fixi.COMPLIANCE_MODES.STRICT
+      );
+
+      FixiCore.setIfDefined(adapter.options, 'handler', cfg.handler);
+      FixiCore.setIfDefined(adapter.options, 'error', cfg.error);
+      FixiCore.setIfDefined(adapter.options, 'waiting', cfg.waiting);
+
+      if (typeof adapter.maxFITSMemory === 'function' && FixiCore.isNumber(cfg.maxMemory) && cfg.maxMemory > 0) {
+        adapter.maxFITSMemory(cfg.maxMemory);
+      }
+
+      return adapter.options;
+    };
+
+    Fixi.init = function init(options?: FixiInitOptions): Promise<any> {
+      return FixiWasmRuntime.init(options).then(() => Fixi);
+    };
+
+    Fixi.ready = function ready(): boolean {
+      return FixiWasmRuntime.isReady();
+    };
+
+    Fixi.inspectFITS = function inspectFITS(source: any, options?: FixiInitOptions): Promise<FixiFitsSummary> {
+      const strict =
+        FixiCore.normalizeComplianceMode(Fixi, options && options.fitsCompliance) === Fixi.COMPLIANCE_MODES.STRICT;
+      return FixiWasmRuntime.init(options).then(() => FixiRustAdapter.inspectSource(source, strict));
+    };
+
+    Fixi.extractHDU = function extractHDU(source: any, hduIndex: number, options?: FixiInitOptions): Promise<any> {
+      const strict =
+        FixiCore.normalizeComplianceMode(Fixi, options && options.fitsCompliance) === Fixi.COMPLIANCE_MODES.STRICT;
+      return FixiWasmRuntime.init(options).then(() => FixiRustAdapter.extractFromSource(source, hduIndex, strict));
+    };
+
+    Fixi.createRustWasmAdapter = function createRustWasmAdapter(): any {
+      if (!FixiWasmRuntime.isReady()) {
+        throw new Error('Fixi Rust/WASM runtime is not initialized; call Fixi.init() first');
+      }
+
+      return FixiRustAdapter.createAdapter();
+    };
+
+    Fixi.createXisfAdapter = function createXisfAdapter(): never {
+      throw new Error('XISF backend is not implemented yet');
+    };
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "none",
+    "lib": [
+      "ES2020",
+      "DOM"
+    ],
+    "outFile": "dist/fixi.js",
+    "removeComments": false,
+    "strict": false,
+    "skipLibCheck": true
+  },
+  "files": [
+    "src/types.ts",
+    "src/fits-table.ts",
+    "src/wasm-loader.ts",
+    "src/wcs-lite.ts",
+    "src/rust-adapter-shared.ts",
+    "src/rust-adapter-vfs.ts",
+    "src/rust-adapter-zscale.ts",
+    "src/rust-adapter-source.ts",
+    "src/rust-adapter-hdu.ts",
+    "src/rust-adapter-montage.ts",
+    "src/rust-adapter.ts",
+    "src/fixi/core.ts",
+    "src/fixi/compliance.ts",
+    "src/fixi/compression.ts",
+    "src/fixi/runtime.ts",
+    "src/fixi.ts"
+  ]
+}

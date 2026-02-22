@@ -1,0 +1,130 @@
+function fitCard(line) {
+  const card = String(line || "").slice(0, 80);
+  return card + " ".repeat(80 - card.length);
+}
+
+function fitLogicalCard(key, value) {
+  const rhs = value ? "T" : "F";
+  return fitCard(`${String(key).padEnd(8, " ")}= ${rhs.toString().padStart(20, " ")}`);
+}
+
+function fitIntCard(key, value) {
+  return fitCard(`${String(key).padEnd(8, " ")}= ${String(value).padStart(20, " ")}`);
+}
+
+function fitStringCard(key, value) {
+  const text = `'${String(value).replace(/'/g, "''")}'`;
+  return fitCard(`${String(key).padEnd(8, " ")}= ${text.padStart(20, " ")}`);
+}
+
+function buildHeader(cards) {
+  const all = cards.concat([fitCard("END")]).join("");
+  const padded = all + " ".repeat((2880 - (all.length % 2880)) % 2880);
+  return Buffer.from(padded, "ascii");
+}
+
+function makeSyntheticTableFITS() {
+  const primaryHeader = buildHeader([
+    fitLogicalCard("SIMPLE", true),
+    fitIntCard("BITPIX", 8),
+    fitIntCard("NAXIS", 0),
+    fitLogicalCard("EXTEND", true)
+  ]);
+
+  const tableHeader = buildHeader([
+    fitStringCard("XTENSION", "BINTABLE"),
+    fitIntCard("BITPIX", 8),
+    fitIntCard("NAXIS", 2),
+    fitIntCard("NAXIS1", 12),
+    fitIntCard("NAXIS2", 4),
+    fitIntCard("PCOUNT", 0),
+    fitIntCard("GCOUNT", 1),
+    fitIntCard("TFIELDS", 3),
+    fitStringCard("EXTNAME", "EVENTS"),
+    fitStringCard("TTYPE1", "X"),
+    fitStringCard("TFORM1", "1E"),
+    fitIntCard("TLMIN1", 1),
+    fitIntCard("TLMAX1", 8),
+    fitStringCard("TTYPE2", "Y"),
+    fitStringCard("TFORM2", "1E"),
+    fitIntCard("TLMIN2", 1),
+    fitIntCard("TLMAX2", 8),
+    fitStringCard("TTYPE3", "PHA"),
+    fitStringCard("TFORM3", "1J")
+  ]);
+
+  const rows = [
+    { x: 2, y: 2, pha: 50 },
+    { x: 4, y: 4, pha: 120 },
+    { x: 6, y: 6, pha: 180 },
+    { x: 7, y: 7, pha: 300 }
+  ];
+  const rowWidth = 12;
+  const tableData = Buffer.alloc(rows.length * rowWidth);
+  for (let i = 0; i < rows.length; i += 1) {
+    const offset = i * rowWidth;
+    tableData.writeFloatBE(rows[i].x, offset);
+    tableData.writeFloatBE(rows[i].y, offset + 4);
+    tableData.writeInt32BE(rows[i].pha, offset + 8);
+  }
+  const tableDataPadded = Buffer.concat([tableData, Buffer.alloc((2880 - (tableData.length % 2880)) % 2880)]);
+
+  return Buffer.concat([primaryHeader, tableHeader, tableDataPadded]);
+}
+
+function makeSyntheticImageFITS(width, height) {
+  const imageHeader = buildHeader([
+    fitLogicalCard("SIMPLE", true),
+    fitIntCard("BITPIX", -32),
+    fitIntCard("NAXIS", 2),
+    fitIntCard("NAXIS1", width),
+    fitIntCard("NAXIS2", height),
+    fitLogicalCard("EXTEND", true)
+  ]);
+
+  const pixelCount = width * height;
+  const imageData = Buffer.alloc(pixelCount * 4);
+  for (let i = 0; i < pixelCount; i += 1) {
+    imageData.writeFloatBE(i + 1, i * 4);
+  }
+  const imageDataPadded = Buffer.concat([imageData, Buffer.alloc((2880 - (imageData.length % 2880)) % 2880)]);
+
+  return Buffer.concat([imageHeader, imageDataPadded]);
+}
+
+function sumInt32Array(values) {
+  let total = 0;
+  for (let i = 0; i < values.length; i += 1) {
+    total += values[i];
+  }
+  return total;
+}
+
+function makeSimpleWcsHeaderText() {
+  return [
+    fitCard("SIMPLE  =                    T"),
+    fitCard("BITPIX  =                    8"),
+    fitCard("NAXIS   =                    2"),
+    fitCard("NAXIS1  =                  100"),
+    fitCard("NAXIS2  =                  100"),
+    fitCard("CTYPE1  = 'RA---TAN'"),
+    fitCard("CTYPE2  = 'DEC--TAN'"),
+    fitCard("CRVAL1  =                180.0"),
+    fitCard("CRVAL2  =                 45.0"),
+    fitCard("CRPIX1  =                 50.0"),
+    fitCard("CRPIX2  =                 50.0"),
+    fitCard("CD1_1   =      -0.0002777778"),
+    fitCard("CD1_2   =                 0.0"),
+    fitCard("CD2_1   =                 0.0"),
+    fitCard("CD2_2   =       0.0002777778"),
+    fitCard("RADECSYS= 'FK5'"),
+    fitCard("END")
+  ].join("\n");
+}
+
+module.exports = {
+  makeSimpleWcsHeaderText,
+  makeSyntheticImageFITS,
+  makeSyntheticTableFITS,
+  sumInt32Array
+};

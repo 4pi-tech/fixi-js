@@ -1,0 +1,24 @@
+{
+  "name": "@onekiloparsec/fixi-js",
+  "version": "0.3.0",
+  "private": false,
+  "license": "UNLICENSED",
+  "description": "FITS/XISF adapter layer extracted from JS9",
+  "main": "dist/fixi.js",
+  "publishConfig": {
+    "access": "restricted"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build:wasm": "cargo build --manifest-path rust/fixi-core/Cargo.toml --target wasm32-unknown-unknown --release && cp rust/fixi-core/target/wasm32-unknown-unknown/release/fixi_core.wasm dist/fixi_core.wasm",
+    "build:ts": "tsc -p tsconfig.build.json",
+    "build": "npm run build:wasm && npm run build:ts",
+    "test": "npm run build && cargo test --manifest-path rust/fixi-core/Cargo.toml && node test/fixi.test.js && node test/fixtures.test.js"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}
