@@ -6,7 +6,12 @@
   "description": "FITS/XISF adapter layer extracted from JS9",
   "main": "dist/fixi.js",
   "publishConfig": {
-    "access": "restricted"
+    "access": "restricted",
+    "registry": "https://npm.pkg.github.com"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/onekiloparsec/fixi-js.git"
   },
   "files": [
     "dist",
