@@ -29,14 +29,24 @@ for JS9 integration.
   The `Fixi` adapter handles both FITS and XISF inputs without per-format
   plumbing on the consumer side.
 
-XISF (basic, v1) supports:
-- monochrome 2D images (single `<Image>` element, `colorSpace="Gray"`)
+XISF support covers:
+- monochrome 2D images and multi-image XISF documents
+- multi-channel images (`RGB`, `RGBA`, `CIELab`, `CIEXYZ`, `Gray`),
+  exposed as one logical HDU per channel; both `Planar` (default) and
+  `Normal` (pixel-interleaved) `pixelStorage` modes are supported
+- all sample formats (`UInt8`/`16`/`32`, `Int8`/`16`/`32`, `Float32`/`64`)
+  with little-endian and big-endian `byteOrder`
 - `attachment` data blocks (offset/size in the XISF binary section)
+- `inline` and `embedded` data blocks (base64 and hex encodings)
 - compression codecs `zlib`, `lz4`/`lz4hc`, `zstd`
+- integrity checksums: `sha-1`, `sha-256`, `sha-512`, `sha3-256`, `sha3-512`
+  (verified against the on-disk data block bytes — fail-closed)
 - `<FITSKeyword>` translation into the synthesised FITS header
+- `<Property>` tree pass-through (file-level + per-image scalar properties
+  surface in the meta JSON under `properties`)
 
-Out of scope for v1: multi-channel/RGB XISF, multi-image files,
-embedded/inline data blocks, checksum verification.
+XISF and FITS share the same WASM ABI (`fixi_parse_summary`,
+`fixi_extract_image`); the core dispatches on the input magic bytes.
 
 ## FITS Compliance
 
