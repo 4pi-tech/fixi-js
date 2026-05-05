@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::slice;
 use std::sync::{Mutex, MutexGuard};
 
+mod compression;
 mod fits;
+mod xisf;
 mod zscale;
 
 pub(crate) const FITS_BLOCK_SIZE: usize = 2880;
@@ -32,6 +34,7 @@ pub(crate) struct ParsedHdu {
     pub(crate) is_image: bool,
 }
 
+#[derive(Debug)]
 pub(crate) struct DecodedImage {
     pub(crate) meta_json: String,
     pub(crate) image: Vec<f32>,
@@ -76,6 +79,18 @@ pub extern "C" fn fixi_parse_summary(input_ptr: *const u8, input_len: usize, str
         Err(error) => return set_error(error),
     };
 
+    if xisf::is_xisf(bytes) {
+        return match xisf::parse_xisf(bytes, strict != 0) {
+            Ok(parsed) => {
+                set_last_json(xisf::summary_to_json(&parsed).into_bytes());
+                set_last_image(Vec::new());
+                clear_error();
+                0
+            }
+            Err(error) => set_error(error),
+        };
+    }
+
     match fits::parse_hdus(bytes, strict != 0) {
         Ok(hdus) => {
             set_last_json(fits::summary_to_json(&hdus).into_bytes());
@@ -98,6 +113,22 @@ pub extern "C" fn fixi_extract_image(
         Ok(bytes) => bytes,
         Err(error) => return set_error(error),
     };
+
+    if xisf::is_xisf(bytes) {
+        let parsed = match xisf::parse_xisf(bytes, strict != 0) {
+            Ok(parsed) => parsed,
+            Err(error) => return set_error(error),
+        };
+        return match xisf::decode_image(bytes, &parsed, hdu_index) {
+            Ok(decoded) => {
+                set_last_json(decoded.meta_json.into_bytes());
+                set_last_image(decoded.image);
+                clear_error();
+                0
+            }
+            Err(error) => set_error(error),
+        };
+    }
 
     let hdus = match fits::parse_hdus(bytes, strict != 0) {
         Ok(hdus) => hdus,

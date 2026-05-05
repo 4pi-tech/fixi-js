@@ -66,8 +66,10 @@ namespace FixiRuntime {
       return FixiRustAdapter.createAdapter();
     };
 
-    Fixi.createXisfAdapter = function createXisfAdapter(): never {
-      throw new Error('XISF backend is not implemented yet');
+    Fixi.createXisfAdapter = function createXisfAdapter(): any {
+      // The Rust/WASM core dispatches FITS and XISF internally based on the
+      // input magic bytes, so the same adapter object handles both formats.
+      return Fixi.createRustWasmAdapter();
     };
   }
 }

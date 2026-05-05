@@ -24,7 +24,19 @@ for JS9 integration.
 - FITS `BINTABLE` HDUs are binned to JS9 images with column selection and filters.
 - Adapter-native zscale (`computeZscale`) is implemented for JS9 image scaling
   through Rust/WASM with TypeScript fallback.
-- XISF backend is planned and reserved as a separate adapter.
+- XISF parsing is implemented in the same Rust/WASM core and dispatched
+  by magic-byte sniffing in `fixi_parse_summary` / `fixi_extract_image`.
+  The `Fixi` adapter handles both FITS and XISF inputs without per-format
+  plumbing on the consumer side.
+
+XISF (basic, v1) supports:
+- monochrome 2D images (single `<Image>` element, `colorSpace="Gray"`)
+- `attachment` data blocks (offset/size in the XISF binary section)
+- compression codecs `zlib`, `lz4`/`lz4hc`, `zstd`
+- `<FITSKeyword>` translation into the synthesised FITS header
+
+Out of scope for v1: multi-channel/RGB XISF, multi-image files,
+embedded/inline data blocks, checksum verification.
 
 ## FITS Compliance
 
@@ -82,4 +94,4 @@ This package is configured for restricted publishing under `@onekiloparsec`.
 ## References
 
 - FITS standard material: https://fits.gsfc.nasa.gov
-- XISF implementation references will be added in the XISF phase.
+- XISF specification: https://pixinsight.com/doc/docs/XISF-1.0-spec/XISF-1.0-spec.html

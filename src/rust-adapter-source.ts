@@ -193,12 +193,29 @@ namespace FixiRustAdapterSource {
     };
   }
 
+  function isXisfBytes(bytes: Uint8Array): boolean {
+    if (bytes.length < 8) {
+      return false;
+    }
+    return (
+      bytes[0] === 0x58 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x53 &&
+      bytes[3] === 0x46 &&
+      bytes[4] === 0x30 &&
+      bytes[5] === 0x31 &&
+      bytes[6] === 0x30 &&
+      bytes[7] === 0x30
+    );
+  }
+
   async function buildCacheEntry(source: any, strict: boolean): Promise<FixiCacheEntry> {
     await FixiWasmRuntime.init();
     const sourceBytes = await readSourceBytes(source);
     const decoded = await maybeDecompress(sourceBytes);
     const summaryRaw = FixiWasmRuntime.parseSummary(decoded.bytes, strict);
-    const parsedHdus = FixiFitsTable.parseFitsHdus(decoded.bytes);
+    const isXisf = isXisfBytes(decoded.bytes);
+    const parsedHdus = isXisf ? [] : FixiFitsTable.parseFitsHdus(decoded.bytes);
     const vfile = FixiRustAdapterVfs.registerSourceFile(source, decoded.bytes);
 
     return {
