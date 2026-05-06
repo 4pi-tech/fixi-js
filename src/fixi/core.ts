@@ -1,7 +1,7 @@
 namespace FixiCore {
   export function initialize(Fixi: any): void {
     Fixi.NAME = "Fixi";
-    Fixi.VERSION = "0.4.1";
+    Fixi.VERSION = "0.5.0";
 
     Fixi.BACKENDS = {
       RUST_WASM: "rust-wasm",

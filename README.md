@@ -48,6 +48,30 @@ XISF support covers:
 XISF and FITS share the same WASM ABI (`fixi_parse_summary`,
 `fixi_extract_image`); the core dispatches on the input magic bytes.
 
+## Image Quality Metrics
+
+`fixi-js` exposes a fast star detector / HFR / FWHM measurement that
+runs against any decoded float image (FITS or XISF). It is intended
+for autofocus / focus-quality feedback and basic per-frame QC.
+
+```ts
+const metrics = await Fixi.computeStarMetrics(imageFloat32, width, height, {
+  sigmaThreshold: 5,    // detection threshold above median (in MAD-derived sigma)
+  minSize: 3,           // reject components smaller than this (hot pixels)
+  maxSize: 1024,        // reject blobs larger than this (saturated/extended)
+  maxRadius: 12,        // aperture radius for centroid + HFR
+  maxStarsReturned: 500 // cap on the per-star list
+});
+// metrics.count, metrics.background, metrics.noise, metrics.threshold
+// metrics.hfr / metrics.fwhm / metrics.eccentricity: { median, mean, stddev }
+// metrics.stars[]: { x, y, peak, flux, hfr, fwhm, sigmaX, sigmaY, eccentricity }
+```
+
+Algorithm: median + MAD background, threshold = bg + sigma * 1.4826 * MAD,
+8-connected component labeling, flux-weighted centroid, second-moment
+FWHM (`2*sqrt(2*ln(2)) * sigma`), and HFR via radial flux profile
+interpolated to the half-flux radius.
+
 ## FITS Compliance
 
 `fixi-js` supports two compliance modes:

@@ -16,6 +16,17 @@ namespace FixiWasmRuntime {
       numsamples: number,
       perline: number
     ): number;
+    fixi_compute_star_metrics(
+      ptr: number,
+      len: number,
+      width: number,
+      height: number,
+      sigmaThreshold: number,
+      minSize: number,
+      maxSize: number,
+      maxRadius: number,
+      maxStarsReturned: number
+    ): number;
     fixi_last_json_ptr(): number;
     fixi_last_json_len(): number;
     fixi_last_image_ptr(): number;
@@ -348,5 +359,63 @@ namespace FixiWasmRuntime {
       samples: Number(parsed && parsed.samples) || 0,
       algorithm: parsed && parsed.algorithm ? String(parsed.algorithm) : "fixi-zscale-wasm-v1"
     };
+  }
+
+  export function computeStarMetrics(
+    data: ArrayLike<number>,
+    width: number,
+    height: number,
+    options: any
+  ): any {
+    const exports = currentExports();
+    if (!data || typeof (data as any).length !== "number") {
+      throw new Error("computeStarMetrics() requires array-like image data");
+    }
+
+    const len = Math.max(0, Math.trunc((data as any).length || 0));
+    const floatData = new Float32Array(len);
+    for (let i = 0; i < len; i += 1) {
+      const value = Number((data as any)[i]);
+      floatData[i] = Number.isFinite(value) ? value : Number.NaN;
+    }
+
+    const bytes = new Uint8Array(floatData.buffer);
+    const opts = options || {};
+    const sigmaThreshold = Number.isFinite(Number(opts.sigmaThreshold))
+      ? Number(opts.sigmaThreshold)
+      : 5.0;
+    const minSize = Number.isFinite(Number(opts.minSize)) ? Math.trunc(Number(opts.minSize)) : 3;
+    const maxSize = Number.isFinite(Number(opts.maxSize)) ? Math.trunc(Number(opts.maxSize)) : 1024;
+    const maxRadius = Number.isFinite(Number(opts.maxRadius)) ? Number(opts.maxRadius) : 12.0;
+    const maxStarsReturned = Number.isFinite(Number(opts.maxStarsReturned))
+      ? Math.trunc(Number(opts.maxStarsReturned))
+      : 500;
+    const safeWidth = Math.max(0, Math.trunc(Number(width)));
+    const safeHeight = Math.max(0, Math.trunc(Number(height)));
+
+    const rc = withInputBuffer(bytes, (ptr, inputLen) =>
+      exports.fixi_compute_star_metrics(
+        ptr,
+        inputLen,
+        safeWidth,
+        safeHeight,
+        sigmaThreshold,
+        minSize,
+        maxSize,
+        maxRadius,
+        maxStarsReturned
+      )
+    );
+
+    if (rc !== 0) {
+      throw new Error(readLastError() || "unknown star metrics error");
+    }
+
+    const json = readUtf8FromMemory(exports.fixi_last_json_ptr(), exports.fixi_last_json_len());
+    try {
+      return JSON.parse(json);
+    } catch (error) {
+      throw new Error("unable to parse star metrics response from WASM runtime");
+    }
   }
 }

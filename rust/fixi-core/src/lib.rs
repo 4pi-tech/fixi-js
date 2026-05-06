@@ -4,6 +4,7 @@ use std::sync::{Mutex, MutexGuard};
 
 mod compression;
 mod fits;
+mod photometry;
 mod xisf;
 mod zscale;
 
@@ -184,6 +185,49 @@ pub extern "C" fn fixi_compute_zscale(
                 )
                 .into_bytes(),
             );
+            set_last_image(Vec::new());
+            clear_error();
+            0
+        }
+        Err(error) => set_error(error),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fixi_compute_star_metrics(
+    input_ptr: *const u8,
+    input_len: usize,
+    width: usize,
+    height: usize,
+    sigma_threshold: f64,
+    min_size: usize,
+    max_size: usize,
+    max_radius: f64,
+    max_stars_returned: usize,
+) -> i32 {
+    let bytes = match get_input_slice(input_ptr, input_len) {
+        Ok(bytes) => bytes,
+        Err(error) => return set_error(error),
+    };
+
+    let pixels = match zscale::parse_f32_le_values(bytes) {
+        Ok(values) => values,
+        Err(error) => return set_error(error),
+    };
+
+    let opts = photometry::StarMetricsOptions {
+        sigma_threshold,
+        min_size: min_size.max(1),
+        max_size: if max_size == 0 { 1024 } else { max_size },
+        max_radius: if max_radius <= 0.0 { 12.0 } else { max_radius },
+        max_stars_returned: if max_stars_returned == 0 { 500 } else { max_stars_returned },
+    };
+
+    let pixels_f32: Vec<f32> = pixels.into_iter().map(|v| v as f32).collect();
+    match photometry::compute_star_metrics(&pixels_f32, width, height, opts) {
+        Ok(metrics) => {
+            let json = photometry::metrics_to_json(&metrics, opts.max_stars_returned);
+            set_last_json(json.into_bytes());
             set_last_image(Vec::new());
             clear_error();
             0

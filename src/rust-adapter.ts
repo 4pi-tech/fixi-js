@@ -35,7 +35,8 @@ namespace FixiRustAdapter {
         scaling: true,
         reprojection: false,
         analysis: false,
-        compression: true
+        compression: true,
+        photometry: true
       }
     };
 
@@ -140,6 +141,23 @@ namespace FixiRustAdapter {
       } catch (_error) {
         return FixiRustAdapterZscale.computeZscaleRange(data, Number(width || 0), Number(height || 0), options || {});
       }
+    };
+
+    adapter.computeStarMetrics = function computeStarMetrics(
+      data: ArrayLike<number>,
+      width: number,
+      height: number,
+      options: any
+    ): any {
+      if (!data || typeof (data as any).length !== "number") {
+        throw new Error("computeStarMetrics() requires an array-like image payload");
+      }
+      return FixiWasmRuntime.computeStarMetrics(
+        data,
+        Number(width || 0),
+        Number(height || 0),
+        options || {}
+      );
     };
 
     if (supportsWcsLite && wcsLite) {

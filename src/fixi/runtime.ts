@@ -66,6 +66,17 @@ namespace FixiRuntime {
       return FixiRustAdapter.createAdapter();
     };
 
+    Fixi.computeStarMetrics = function computeStarMetrics(
+      image: any,
+      width: number,
+      height: number,
+      options?: FixiInitOptions & { sigmaThreshold?: number; minSize?: number; maxSize?: number; maxRadius?: number; maxStarsReturned?: number }
+    ): Promise<any> {
+      return FixiWasmRuntime.init(options).then(() =>
+        FixiWasmRuntime.computeStarMetrics(image, width, height, options || {})
+      );
+    };
+
     Fixi.createXisfAdapter = function createXisfAdapter(): any {
       // The Rust/WASM core dispatches FITS and XISF internally based on the
       // input magic bytes, so the same adapter object handles both formats.
