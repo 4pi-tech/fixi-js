@@ -1,3 +1,4 @@
 node_modules/
 rust/fixi-core/target/
 dist/
+.DS_Store
