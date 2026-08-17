@@ -12,10 +12,20 @@
 //!    union-find.
 //! 4. Per-component filtering: minimum and maximum size, no edge contact,
 //!    peak strictly above threshold.
-//! 5. Per-star measurement: flux-weighted centroid, central second
-//!    moments, FWHM = 2 sqrt(2 ln 2) * sigma, HFR by walking concentric
-//!    rings up to R_max and interpolating to half the enclosed flux.
+//! 5. Per-star measurement: flux-weighted centroid, HFR by accumulating
+//!    signed background-subtracted flux into sub-pixel rings and
+//!    interpolating to half the enclosed flux, then adaptive
+//!    (Gaussian-weighted) second moments seeded from that HFR, giving
+//!    FWHM = 2 sqrt(2 ln 2) * sigma.
 //! 6. Aggregate: count, median / mean / stddev of HFR and FWHM.
+//!
+//! Three details in step 5 are load-bearing, and each was wrong once:
+//! the moments are Gaussian-weighted rather than flat-aperture, the
+//! background subtraction is signed rather than clamped, and pixels are
+//! spread over the radial span they cover rather than treated as point
+//! samples. Without them the reported FWHM tracked R_max instead of the
+//! PSF, and HFR drifted with both R_max and the star's sub-pixel position.
+//! See the comments in `measure_component` and `compute_hfr`.
 
 use std::cmp::Ordering;
 
@@ -350,39 +360,79 @@ fn measure_component(
     let cx = sx / sw;
     let cy = sy / sw;
 
-    // Second moments around the centroid, then sigma + FWHM.
-    let mut mxx = 0.0f64;
-    let mut myy = 0.0f64;
-    let mut mxy = 0.0f64;
-    let mut wsum = 0.0f64;
-    for y in ys..=ye {
-        for x in xs..=xe {
-            let dx = x as f64 - cx;
-            let dy = y as f64 - cy;
-            if dx * dx + dy * dy > max_radius * max_radius {
-                continue;
+    let hfr = compute_hfr(image, width, height, cx, cy, background, max_radius);
+
+    // Adaptive (Gaussian-weighted) second moments.
+    //
+    // Unweighted moments over a flat aperture of radius max_radius weight
+    // every pixel by r^2, and most of the aperture *area* sits in the outer
+    // annulus where there is no star left - only background noise clamped to
+    // non-negative values, which therefore contributes a large, strictly
+    // positive bias. The measured FWHM then grows with max_radius instead of
+    // measuring the PSF. Weighting by a Gaussian matched to the source kills
+    // that contribution exponentially; the weighting is then divided out:
+    //   M_measured^-1 = M_true^-1 + W^-1,  W = sigma_w^2 * I
+    let (mut mxx, mut myy, mut mxy) = (0.0f64, 0.0f64, 0.0f64);
+    let seed = (hfr / 1.177_410_022_515_474_7).max(0.5);
+    let mut sw2 = (seed * seed).clamp(0.25, max_radius * max_radius * 0.25);
+    for _ in 0..12 {
+        let r_w = (3.0 * sw2.sqrt()).min(max_radius);
+        let (mut wxx, mut wyy, mut wxy, mut wsum) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for y in ys..=ye {
+            for x in xs..=xe {
+                let dx = x as f64 - cx;
+                let dy = y as f64 - cy;
+                let r2 = dx * dx + dy * dy;
+                if r2 > r_w * r_w {
+                    continue;
+                }
+                let raw = image[y * width + x] as f64;
+                if !raw.is_finite() {
+                    continue;
+                }
+                let v = (raw - background).max(0.0);
+                if v <= 0.0 {
+                    continue;
+                }
+                let w = v * (-0.5 * r2 / sw2).exp();
+                wsum += w;
+                wxx += w * dx * dx;
+                wyy += w * dy * dy;
+                wxy += w * dx * dy;
             }
-            let i = y * width + x;
-            let raw = image[i] as f64;
-            if !raw.is_finite() {
-                continue;
-            }
-            let v = (raw - background).max(0.0);
-            if v <= 0.0 {
-                continue;
-            }
-            wsum += v;
-            mxx += v * dx * dx;
-            myy += v * dy * dy;
-            mxy += v * dx * dy;
         }
+        if wsum <= 0.0 {
+            break;
+        }
+        wxx /= wsum;
+        wyy /= wsum;
+        wxy /= wsum;
+        // Deconvolve the weight: M_true = (M_meas^-1 - W^-1)^-1.
+        let det = wxx * wyy - wxy * wxy;
+        let (txx, tyy, txy) = if det > 0.0 {
+            let (ixx, iyy, ixy) = (wyy / det - 1.0 / sw2, wxx / det - 1.0 / sw2, -wxy / det);
+            let idet = ixx * iyy - ixy * ixy;
+            if idet > 0.0 && ixx > 0.0 && iyy > 0.0 {
+                (iyy / idet, ixx / idet, -ixy / idet)
+            } else {
+                (wxx, wyy, wxy) // weight too narrow to deconvolve; keep as-is
+            }
+        } else {
+            (wxx, wyy, wxy)
+        };
+        mxx = txx;
+        myy = tyy;
+        mxy = txy;
+        // Re-match the weight to the current estimate and iterate.
+        let next = (0.5 * (txx + tyy)).clamp(0.25, max_radius * max_radius * 0.25);
+        if ((next - sw2) / sw2).abs() < 1e-3 {
+            break;
+        }
+        sw2 = next;
     }
-    if wsum <= 0.0 {
+    if !(mxx.is_finite() && myy.is_finite()) || mxx <= 0.0 || myy <= 0.0 {
         return None;
     }
-    mxx /= wsum;
-    myy /= wsum;
-    mxy /= wsum;
     let sigma_x = mxx.max(0.0).sqrt();
     let sigma_y = myy.max(0.0).sqrt();
     let avg_var = 0.5 * (mxx + myy);
@@ -403,8 +453,6 @@ fn measure_component(
     } else {
         0.0
     };
-
-    let hfr = compute_hfr(image, width, height, cx, cy, background, max_radius);
 
     Some(Star {
         x: cx,
@@ -428,18 +476,35 @@ fn compute_hfr(
     background: f64,
     max_radius: f64,
 ) -> f64 {
-    // Bin bg-subtracted, clamped flux into 1-pixel-wide rings; then walk
-    // outward summing flux and find the radius at which the running sum
-    // crosses half of the ring-total.
-    let nbins = (max_radius.ceil() as usize).max(2);
+    // Bin background-subtracted flux into narrow rings, then walk outward and
+    // find the radius at which the running sum crosses half the total.
+    //
+    // Two details matter for accuracy, and both used to be wrong:
+    //
+    // * The subtraction is *signed*. Clamping residuals to non-negative
+    //   rectifies the background noise into a strictly positive pedestal,
+    //   and since ring area grows with r that pedestal piles up in the outer
+    //   rings and drags the half-flux radius outward. Letting negative
+    //   residuals cancel positive ones keeps the sky at zero in the mean.
+    //
+    // * A pixel is an area, not a point. Dropping all of a pixel's flux at
+    //   the single radius of its centre makes the sampled curve a staircase
+    //   whose risers sit at the handful of radii the grid happens to offer
+    //   (0, 1, sqrt(2), 2, ... for a star centred on a pixel). The half-flux
+    //   level then lands in a gap between risers and the answer snaps to the
+    //   edge of that gap, so HFR swung by -9%..+14% purely with the star's
+    //   sub-pixel position at sigma = 1.5 px. Spreading each pixel's flux
+    //   across the radial span it physically covers, [r - 1/2, r + 1/2],
+    //   removes that dependence.
+    const SUBBINS: usize = 16; // rings per pixel
+    let nbins = ((max_radius.ceil() as usize).max(2) + 1) * SUBBINS;
     let mut ring_flux = vec![0.0f64; nbins + 1];
+    let scale = SUBBINS as f64;
 
-    let r_box = max_radius.ceil() as i64;
     let xs = ((cx - max_radius).floor().max(0.0)) as i64;
     let xe = ((cx + max_radius).ceil().min(width as f64 - 1.0)) as i64;
     let ys = ((cy - max_radius).floor().max(0.0)) as i64;
     let ye = ((cy + max_radius).ceil().min(height as f64 - 1.0)) as i64;
-    let _ = r_box; // r_box was for symmetry with the centroid step
 
     for y in ys..=ye {
         for x in xs..=xe {
@@ -454,10 +519,25 @@ fn compute_hfr(
             if !raw.is_finite() {
                 continue;
             }
-            let v = (raw - background).max(0.0);
-            let bin = r.floor() as usize;
-            if bin <= nbins {
-                ring_flux[bin] += v;
+            let v = raw - background;
+            // Smear the pixel over [r - 1/2, r + 1/2] with exact fractional
+            // overlap, so the result does not depend on where the sub-bin
+            // edges happen to fall.
+            let lo = (r - 0.5).max(0.0);
+            let hi = r + 0.5;
+            let span = hi - lo;
+            if span <= 0.0 {
+                continue;
+            }
+            let first = (lo * scale).floor() as usize;
+            let last = ((hi * scale).ceil() as usize).min(nbins);
+            for k in first..=last {
+                let bin_lo = k as f64 / scale;
+                let bin_hi = (k + 1) as f64 / scale;
+                let overlap = hi.min(bin_hi) - lo.max(bin_lo);
+                if overlap > 0.0 {
+                    ring_flux[k] += v * overlap / span;
+                }
             }
         }
     }
@@ -472,13 +552,12 @@ fn compute_hfr(
         let new_cum = cumulative + ring_flux[i];
         if new_cum >= half {
             // Linear interpolation inside this ring.
-            let needed = half - cumulative;
             let frac = if ring_flux[i] > 0.0 {
-                needed / ring_flux[i]
+                ((half - cumulative) / ring_flux[i]).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            return i as f64 + frac;
+            return (i as f64 + frac) / scale;
         }
         cumulative = new_cum;
     }
@@ -590,6 +669,228 @@ mod tests {
         }
     }
 
+    /// Deterministic gaussian deviates (Box-Muller over a xorshift stream) so
+    /// the noisy tests below are reproducible without a dev-dependency.
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn uniform(&mut self) -> f64 {
+            ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64)
+        }
+        fn normal(&mut self) -> f64 {
+            let u1 = self.uniform().max(1e-12);
+            let u2 = self.uniform();
+            (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+        }
+    }
+
+    /// A noisy field of identical Gaussian stars, at the statistics of a real
+    /// sub-frame (background 1188 ADU, read+sky noise sigma ~6 ADU).
+    fn noisy_star_field(sigma_truth: f64, seed: u64) -> (Vec<f32>, usize, usize) {
+        noisy_star_field_with_noise(sigma_truth, 5.93, seed)
+    }
+
+    fn noisy_star_field_with_noise(
+        sigma_truth: f64,
+        noise: f64,
+        seed: u64,
+    ) -> (Vec<f32>, usize, usize) {
+        let (width, height) = (512usize, 512usize);
+        let mut rng = Rng(seed);
+        let mut image = vec![0.0f32; width * height];
+        for p in image.iter_mut() {
+            *p = (1188.0 + noise * rng.normal()) as f32;
+        }
+        let step = 48usize;
+        let mut y = step;
+        while y < height - step {
+            let mut x = step;
+            while x < width - step {
+                let flux = 2.0e3 * (100.0f64).powf(rng.uniform());
+                let peak = flux / (2.0 * PI * sigma_truth * sigma_truth);
+                add_gaussian(
+                    &mut image,
+                    width,
+                    x as f64 + rng.uniform(),
+                    y as f64 + rng.uniform(),
+                    sigma_truth,
+                    peak,
+                );
+                x += step;
+            }
+            y += step;
+        }
+        (image, width, height)
+    }
+
+    fn median_of(mut v: Vec<f64>) -> f64 {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+        v[v.len() / 2]
+    }
+
+    /// Regression test for the flat-aperture moment bias.
+    ///
+    /// Background noise clamped to non-negative values leaves a positive
+    /// pedestal across the whole aperture. Unweighted moments weight that
+    /// pedestal by r^2, and since most of a disc's area sits in its outer
+    /// annulus, the sky rather than the star used to set the answer: the
+    /// reported FWHM grew with max_radius (+22% at R=12, +126% at R=20 for a
+    /// sigma=1.767 px PSF) while HFR stayed put, so FWHM/HFR ran up to ~3
+    /// where a Gaussian demands exactly 2.
+    ///
+    /// The measured FWHM must be a property of the PSF, not of the aperture
+    /// we happened to measure it in.
+    #[test]
+    fn fwhm_is_independent_of_max_radius_under_realistic_noise() {
+        let sigma_truth = 1.767f64; // FWHM 4.16 px, HFR 2.08 px
+        let expected_fwhm = FWHM_SIGMA * sigma_truth;
+        let (image, width, height) = noisy_star_field(sigma_truth, 0x2545_F491_4F6C_DD1D);
+
+        for max_radius in [8.0f64, 12.0, 20.0] {
+            let opts = StarMetricsOptions {
+                sigma_threshold: 5.0,
+                min_size: 3,
+                max_size: 1024,
+                max_radius,
+                max_stars_returned: 5000,
+            };
+            let metrics = compute_star_metrics(&image, width, height, opts).expect("metrics");
+            assert!(
+                metrics.stars.len() > 30,
+                "expected a populated field at R={max_radius}, got {}",
+                metrics.stars.len()
+            );
+
+            let fwhm = median_of(metrics.stars.iter().map(|s| s.fwhm).collect());
+            let hfr = median_of(metrics.stars.iter().map(|s| s.hfr).collect());
+
+            assert!(
+                (fwhm - expected_fwhm).abs() / expected_fwhm < 0.10,
+                "median FWHM at max_radius={max_radius}: got {fwhm:.3}, expected ~{expected_fwhm:.3}"
+            );
+            // The Gaussian identity FWHM = 2 * HFR is the cross-check that
+            // originally exposed the bug in the field.
+            let ratio = fwhm / hfr;
+            assert!(
+                (1.90..=2.10).contains(&ratio),
+                "FWHM/HFR at max_radius={max_radius}: got {ratio:.2} (FWHM {fwhm:.3}, HFR {hfr:.3}), \
+                 a Gaussian PSF requires 2.00"
+            );
+        }
+    }
+
+    /// Regression test for the two HFR biases.
+    ///
+    /// (1) Clamping background residuals to non-negative rectified the sky
+    /// noise into a positive pedestal; ring area grows with r, so the
+    /// pedestal accumulated outward and HFR crept up with max_radius
+    /// (2.11 -> 2.35 over R = 8..20 against a truth of 2.08).
+    ///
+    /// (2) One-pixel rings placed a pixel centred at r anywhere in
+    /// [floor(r), floor(r)+1), biasing every pixel outward by up to half a
+    /// pixel - worth about +16% on a sigma=1.6 PSF even with no noise at all.
+    #[test]
+    fn hfr_is_unbiased_and_independent_of_max_radius() {
+        let sigma_truth = 1.767f64;
+        let expected_hfr = sigma_truth * (2.0f64 * 2.0f64.ln()).sqrt(); // 2.080 px
+
+        // Both with and without noise: (2) must hold even on a clean frame.
+        for (label, noise) in [("noiseless", 0.0f64), ("noisy", 5.93)] {
+            let (image, width, height) = noisy_star_field_with_noise(
+                sigma_truth,
+                noise,
+                0x5DEE_CE66_D0F1_1EE5,
+            );
+            for max_radius in [8.0f64, 12.0, 20.0] {
+                let opts = StarMetricsOptions {
+                    sigma_threshold: 5.0,
+                    min_size: 3,
+                    max_size: 1024,
+                    max_radius,
+                    max_stars_returned: 5000,
+                };
+                let metrics = compute_star_metrics(&image, width, height, opts).expect("metrics");
+                assert!(metrics.stars.len() > 30, "{label}: sparse field at R={max_radius}");
+                let hfr = median_of(metrics.stars.iter().map(|s| s.hfr).collect());
+                assert!(
+                    (hfr - expected_hfr).abs() / expected_hfr < 0.05,
+                    "{label}: median HFR at max_radius={max_radius}: got {hfr:.3}, \
+                     expected ~{expected_hfr:.3}"
+                );
+            }
+        }
+    }
+
+    /// HFR must not depend on where the star happens to land within a pixel.
+    ///
+    /// Treating each pixel as a point sample at the radius of its centre made
+    /// the sampled growth curve a staircase with risers only at the radii the
+    /// grid offers. At sigma = 1.5 px the half-flux level fell in a gap
+    /// between risers, and HFR swung from -8.8% (star on a pixel corner) to
+    /// +13.9% (star on a pixel centre) - pure sampling phase, no noise.
+    #[test]
+    fn hfr_does_not_depend_on_sub_pixel_phase() {
+        for sigma_truth in [1.5f64, 2.5] {
+            let expected = sigma_truth * (2.0f64 * 2.0f64.ln()).sqrt();
+            let mut seen: Vec<f64> = Vec::new();
+            for k in 0..=8 {
+                let phase = k as f64 / 16.0; // 0 .. 0.5 px, centre to corner
+                let (width, height) = (64usize, 64usize);
+                let mut image = vec![100.0f32; width * height];
+                add_gaussian(&mut image, width, 32.0 + phase, 32.0 + phase, sigma_truth, 5000.0);
+                let opts = StarMetricsOptions {
+                    sigma_threshold: 5.0,
+                    min_size: 3,
+                    max_size: 1024,
+                    max_radius: 8.0,
+                    max_stars_returned: 10,
+                };
+                let metrics = compute_star_metrics(&image, width, height, opts).expect("metrics");
+                assert_eq!(metrics.stars.len(), 1, "sigma={sigma_truth} phase={phase}");
+                let hfr = metrics.stars[0].hfr;
+                assert!(
+                    (hfr - expected).abs() / expected < 0.04,
+                    "sigma={sigma_truth} phase={phase}: HFR {hfr:.3}, expected ~{expected:.3}"
+                );
+                seen.push(hfr);
+            }
+            let lo = seen.iter().cloned().fold(f64::INFINITY, f64::min);
+            let hi = seen.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            assert!(
+                (hi - lo) / expected < 0.03,
+                "sigma={sigma_truth}: HFR swings {lo:.3}..{hi:.3} across sub-pixel phase"
+            );
+        }
+    }
+
+    /// The recovered FWHM must track the PSF it is given, across the range of
+    /// seeing and focus a telescope actually delivers.
+    #[test]
+    fn fwhm_tracks_psf_width_under_realistic_noise() {
+        for (i, sigma_truth) in [1.0f64, 1.767, 2.5, 4.0].into_iter().enumerate() {
+            let expected_fwhm = FWHM_SIGMA * sigma_truth;
+            let (image, width, height) = noisy_star_field(sigma_truth, 0x9E37_79B9_7F4A_7C15 + i as u64);
+            let opts = StarMetricsOptions {
+                max_radius: 12.0,
+                max_stars_returned: 5000,
+                ..Default::default()
+            };
+            let metrics = compute_star_metrics(&image, width, height, opts).expect("metrics");
+            let fwhm = median_of(metrics.stars.iter().map(|s| s.fwhm).collect());
+            assert!(
+                (fwhm - expected_fwhm).abs() / expected_fwhm < 0.10,
+                "sigma={sigma_truth}: median FWHM {fwhm:.3}, expected ~{expected_fwhm:.3}"
+            );
+        }
+    }
+
     #[test]
     fn detects_synthetic_stars_and_recovers_fwhm() {
         let width = 128usize;
@@ -628,7 +929,7 @@ mod tests {
             // HFR for a 2D Gaussian: sigma * sqrt(2 * ln 2) ~= 1.1774 * sigma.
             let expected_hfr = sigma_truth * (2.0_f64 * 2.0_f64.ln()).sqrt();
             assert!(
-                (star.hfr - expected_hfr).abs() / expected_hfr < 0.25,
+                (star.hfr - expected_hfr).abs() / expected_hfr < 0.08,
                 "HFR off: got {}, expected ~{}",
                 star.hfr,
                 expected_hfr
@@ -670,10 +971,5 @@ mod tests {
         assert!(json.contains("\"hfr\""));
         assert!(json.contains("\"fwhm\""));
         assert!(json.contains("\"algorithm\":\"fixi-photometry-v1\""));
-    }
-
-    #[allow(dead_code)]
-    fn _silence_pi(_: f64) {
-        let _ = PI;
     }
 }

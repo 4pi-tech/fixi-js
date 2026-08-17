@@ -47,15 +47,24 @@ async function run() {
   // FWHM expected for sigma=1.6: 2*sqrt(2 ln 2) * 1.6 ~ 3.77
   const fwhmExpected = 2.354820045 * sigma;
   assert.ok(
-    Math.abs(metrics.fwhm.median - fwhmExpected) / fwhmExpected < 0.2,
+    Math.abs(metrics.fwhm.median - fwhmExpected) / fwhmExpected < 0.05,
     `fwhm.median (${metrics.fwhm.median}) should be near ${fwhmExpected}`
   );
 
   // HFR expected for 2D Gaussian: sigma * sqrt(2 ln 2) ~ 1.88
   const hfrExpected = sigma * Math.sqrt(2 * Math.log(2));
   assert.ok(
-    Math.abs(metrics.hfr.median - hfrExpected) / hfrExpected < 0.3,
+    Math.abs(metrics.hfr.median - hfrExpected) / hfrExpected < 0.08,
     `hfr.median (${metrics.hfr.median}) should be near ${hfrExpected}`
+  );
+
+  // For a Gaussian PSF the two metrics are locked together: FWHM = 2 * HFR.
+  // This identity is the cheapest end-to-end sanity check on the pair, and
+  // it is what caught the flat-aperture moment bias in the field.
+  const ratio = metrics.fwhm.median / metrics.hfr.median;
+  assert.ok(
+    ratio > 1.9 && ratio < 2.1,
+    `fwhm/hfr (${ratio}) should be ~2 for a Gaussian PSF`
   );
 
   // Brightest star is sorted first.
