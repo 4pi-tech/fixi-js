@@ -1,25 +1,41 @@
 //! Star detection and HFR / FWHM measurement on a planar f32 image.
 //!
-//! The algorithm is intentionally simple and fast (single pass detection,
-//! moments-based shape, radial HFR). It is intended for "is the focus
-//! good?" feedback, not for survey-grade photometry.
+//! The algorithm is intentionally simple and fast. It is intended for "is
+//! the focus good?" feedback, not for survey-grade photometry, but it has to
+//! survive raw, uncalibrated frames: gradients, bright extended objects, and
+//! a dense population of hot pixels with a long bright tail.
 //!
 //! Pipeline:
-//! 1. Robust background estimate via median + MAD on a stride-sampled
-//!    subset of finite pixels.
-//! 2. Threshold = background + sigma_threshold * 1.4826 * MAD.
-//! 3. 8-connected component labeling on pixels above threshold using
-//!    union-find.
-//! 4. Per-component filtering: minimum and maximum size, no edge contact,
-//!    peak strictly above threshold.
-//! 5. Per-star measurement: flux-weighted centroid, HFR by accumulating
-//!    signed background-subtracted flux into sub-pixel rings and
-//!    interpolating to half the enclosed flux, then adaptive
+//! 1. Local background: sigma-clipped median on a ~64 px mesh, 3x3 median
+//!    over the mesh, bilinear interpolation. Subtracted from the image.
+//! 2. Cosmetics: a 3x3 median of the residual is the detection input;
+//!    isolated hot pixels never reach the detector. The image used for
+//!    measurement only loses pixels that are far above their 3x3 median and
+//!    more than twice it, which a sampled PSF is not at its peak.
+//! 3. Matched filter: Gaussian smoothing (sigma 1.5 px) of the median image.
+//! 4. Local noise: on the same mesh, the level (P50) and the bright-side
+//!    spread ((P97.7 - P50) / 2) of the filtered image, with bright sources
+//!    (10 sigma against the P84 core) masked out first. Equal to sigma for
+//!    Gaussian noise, but it follows the heavy bright tail of raw frames,
+//!    where MAD (symmetric, core-only) sits far below it.
+//! 5. 8-connected component labeling on pixels whose significance
+//!    (filtered - level) / noise exceeds sigma_threshold, using union-find.
+//! 6. Per-component filtering: minimum and maximum size, no edge contact.
+//! 7. Per-star measurement on the cleaned residual: flux-weighted centroid,
+//!    HFR by accumulating signed background-subtracted flux into sub-pixel
+//!    rings and interpolating to half the enclosed flux, then adaptive
 //!    (Gaussian-weighted) second moments seeded from that HFR, giving
-//!    FWHM = 2 sqrt(2 ln 2) * sigma.
-//! 6. Aggregate: count, median / mean / stddev of HFR and FWHM.
+//!    FWHM = 2 sqrt(2 ln 2) * sigma. Measurements with FWHM < 1 px or with
+//!    HFR > max_radius / 2 (flux spread evenly over the aperture: noise or
+//!    nebulosity) are rejected.
+//! 8. Aggregate: count, median / mean / stddev of HFR and FWHM.
 //!
-//! Three details in step 5 are load-bearing, and each was wrong once:
+//! v1 used a single global median + MAD threshold on the raw pixels with no
+//! smoothing. On a raw 2048x2048 frame of M57 (one pixel in eight carrying
+//! hot-pixel excess) it reported 45868 "stars" for ~185 real ones; see the
+//! `raw_frame_*` test and test/photometry.test.js.
+//!
+//! Three details in step 7 are load-bearing, and each was wrong once:
 //! the moments are Gaussian-weighted rather than flat-aperture, the
 //! background subtraction is signed rather than clamped, and pixels are
 //! spread over the radial span they cover rather than treated as point
@@ -92,23 +108,80 @@ pub(crate) fn compute_star_metrics(
         ));
     }
 
-    let (background, noise) = robust_background(image);
-    let threshold = background + opts.sigma_threshold * noise;
+    // 1. Local background, subtracted. NaNs stay NaN.
+    let bg_map = background_map(image, width, height);
+    let residual: Vec<f32> = image.iter().zip(bg_map.iter()).map(|(v, b)| v - b).collect();
+    let background = median_finite(&bg_map).unwrap_or(0.0);
+    let noise = robust_sigma(&residual);
 
-    let labels = label_above_threshold(image, width, height, threshold as f32);
+    // 2. Cosmetic pass. The 3x3 median removes isolated hot pixels (and
+    //    pairs and triplets of them) from the detection image. The image we
+    //    measure on only loses pixels that are both far above their local
+    //    median and more than twice it, which a sampled PSF never is at its
+    //    peak (see HOT_PIXEL_RATIO).
+    let med = median3x3(&residual, width, height);
+    let clean: Vec<f32> = residual
+        .iter()
+        .zip(med.iter())
+        .map(|(&r, &m)| {
+            let excess = (r - m) as f64;
+            if r.is_finite() && m.is_finite() && excess > HOT_PIXEL_SIGMA * noise && m < HOT_PIXEL_RATIO * r {
+                m
+            } else {
+                r
+            }
+        })
+        .collect();
+
+    // 3. Matched filter, then a local noise map measured on the bright side
+    //    of the filtered image's own distribution.
+    let detect = gaussian_smooth(&med, width, height, DETECT_KERNEL_SIGMA);
+    let noise_floor = (background.abs() * NOISE_FLOOR_REL).max(1e-12) as f32;
+    // Bright sources are masked first: in a crowded cell they cover more
+    // than the 2.3% of pixels the noise quantile reads, and would inflate it.
+    let source_mask = bright_source_mask(&detect, width, height, noise_floor);
+    let (level_map, noise_map) =
+        upper_noise_map(&detect, Some(&source_mask), width, height, 0.977_249_868, 2.0);
+    let significance: Vec<f32> = detect
+        .iter()
+        .zip(level_map.iter().zip(noise_map.iter()))
+        .map(|(&d, (&l, &n))| (d - l) / n.max(noise_floor))
+        .collect();
+    let detection_noise = median_finite(&noise_map).unwrap_or(0.0).max(noise_floor as f64);
+    let threshold = background + opts.sigma_threshold * detection_noise;
+
+    // 4. Connected components above the threshold, measured on the cleaned
+    //    background-subtracted image.
+    let labels = label_above_threshold(&significance, width, height, opts.sigma_threshold as f32);
 
     let mut stars = Vec::<Star>::new();
-    for component in collect_components(&labels, image, width, height) {
+    for component in collect_components(&labels, &clean, width, height) {
         if component.pixels.len() < opts.min_size || component.pixels.len() > opts.max_size {
             continue;
         }
         if component.touches_edge {
             continue;
         }
-        if (component.peak as f64) <= threshold {
+        if !(component.peak > 0.0) {
             continue;
         }
-        if let Some(star) = measure_component(&component, image, width, height, background, opts.max_radius) {
+        if let Some(mut star) = measure_component(&component, &clean, width, height, 0.0, opts.max_radius) {
+            // A PSF narrower than this is a cosmic ray or a hot-pixel cluster
+            // that survived the median, not a star.
+            if !(star.fwhm >= MIN_FWHM) || !(star.hfr > 0.0) {
+                continue;
+            }
+            // Half the flux must sit well inside the measurement aperture.
+            // Noise and extended emission fill it evenly, which drives HFR
+            // to ~0.7 * max_radius (a flat disc); a star that big is not
+            // measurable at this max_radius anyway.
+            if star.hfr > MAX_HFR_FRACTION * opts.max_radius {
+                continue;
+            }
+            // Report the peak in image units, as before.
+            let px = (star.x.round() as usize).min(width - 1);
+            let py = (star.y.round() as usize).min(height - 1);
+            star.peak += bg_map[py * width + px] as f64;
             stars.push(star);
         }
     }
@@ -125,33 +198,353 @@ pub(crate) fn compute_star_metrics(
     })
 }
 
-fn robust_background(image: &[f32]) -> (f64, f64) {
-    // Sample at most ~100k pixels evenly distributed through the image so
-    // the median+MAD estimate stays cheap on full-frame sensors.
-    let target_samples = 100_000usize;
-    let stride = ((image.len() + target_samples - 1) / target_samples).max(1);
+/// Background mesh cell size in pixels (target; cells are evenly split).
+const MESH_CELL: usize = 64;
+/// Gaussian sigma (px) of the detection matched filter.
+const DETECT_KERNEL_SIGMA: f64 = 1.5;
+/// A pixel is a hot pixel when it is this many sigma above its 3x3 median...
+const HOT_PIXEL_SIGMA: f64 = 5.0;
+/// ...and that median is below this fraction of it. For a Gaussian PSF with
+/// sigma >= 0.85 px the 3x3 median at the peak is >= 0.5 of the peak.
+const HOT_PIXEL_RATIO: f32 = 0.5;
+/// Components measuring narrower than this are rejected.
+const MIN_FWHM: f64 = 1.0;
+/// First-pass significance (against core-only noise) above which a source
+/// is masked out of the noise estimate.
+const MASK_SIGMA: f32 = 10.0;
+/// Extra pixels the source mask is grown by, beyond half the source extent.
+const MASK_GROW: usize = 4;
+/// Components whose HFR exceeds this fraction of max_radius are rejected.
+const MAX_HFR_FRACTION: f64 = 0.5;
+/// Noise floor relative to the background level, so noiseless (synthetic)
+/// frames do not divide by zero and f32 rounding is not "signal".
+const NOISE_FLOOR_REL: f64 = 8.0 * f32::EPSILON as f64;
 
-    let mut samples: Vec<f32> = image
+/// Even split of `n` pixels into cells of roughly `MESH_CELL`.
+fn mesh_edges(n: usize) -> Vec<usize> {
+    let cells = ((n as f64 / MESH_CELL as f64).round() as usize).max(1);
+    (0..=cells).map(|i| i * n / cells).collect()
+}
+
+/// Smooth a mesh with a 3x3 median (edge cells use their available
+/// neighbours) and interpolate it bilinearly between cell centres.
+fn expand_mesh(mesh: &[f64], xe: &[usize], ye: &[usize], width: usize, height: usize) -> Vec<f32> {
+    let nx = xe.len() - 1;
+    let ny = ye.len() - 1;
+    let mut smooth = vec![0.0f64; nx * ny];
+    let mut buf: Vec<f64> = Vec::with_capacity(9);
+    for j in 0..ny {
+        for i in 0..nx {
+            buf.clear();
+            for jj in j.saturating_sub(1)..=(j + 1).min(ny - 1) {
+                for ii in i.saturating_sub(1)..=(i + 1).min(nx - 1) {
+                    let v = mesh[jj * nx + ii];
+                    if v.is_finite() {
+                        buf.push(v);
+                    }
+                }
+            }
+            smooth[j * nx + i] = if buf.is_empty() {
+                f64::NAN
+            } else {
+                buf.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+                let n = buf.len();
+                if n % 2 == 1 { buf[n / 2] } else { 0.5 * (buf[n / 2 - 1] + buf[n / 2]) }
+            };
+        }
+    }
+    // Fill cells with no finite data from the mesh median.
+    let fill = {
+        let mut v: Vec<f64> = smooth.iter().copied().filter(|v| v.is_finite()).collect();
+        if v.is_empty() {
+            0.0
+        } else {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+            v[v.len() / 2]
+        }
+    };
+    for v in smooth.iter_mut() {
+        if !v.is_finite() {
+            *v = fill;
+        }
+    }
+
+    let centres = |edges: &[usize]| -> Vec<f64> {
+        edges.windows(2).map(|w| 0.5 * (w[0] + w[1]) as f64 - 0.5).collect()
+    };
+    let cx = centres(xe);
+    let cy = centres(ye);
+    // Index of the lower bracketing centre and the interpolation weight.
+    let bracket = |c: &[f64], p: f64| -> (usize, usize, f64) {
+        if c.len() == 1 || p <= c[0] {
+            return (0, 0, 0.0);
+        }
+        let last = c.len() - 1;
+        if p >= c[last] {
+            return (last, last, 0.0);
+        }
+        let mut k = 0;
+        while c[k + 1] < p {
+            k += 1;
+        }
+        (k, k + 1, (p - c[k]) / (c[k + 1] - c[k]))
+    };
+    let xb: Vec<(usize, usize, f64)> = (0..width).map(|x| bracket(&cx, x as f64)).collect();
+    let mut out = vec![0.0f32; width * height];
+    for y in 0..height {
+        let (j0, j1, ty) = bracket(&cy, y as f64);
+        for x in 0..width {
+            let (i0, i1, tx) = xb[x];
+            let a = smooth[j0 * nx + i0];
+            let b = smooth[j0 * nx + i1];
+            let c = smooth[j1 * nx + i0];
+            let d = smooth[j1 * nx + i1];
+            let top = if a == b { a } else { a + (b - a) * tx };
+            let bot = if c == d { c } else { c + (d - c) * tx };
+            out[y * width + x] = (if top == bot { top } else { top + (bot - top) * ty }) as f32;
+        }
+    }
+    out
+}
+
+/// Per-pixel background: sigma-clipped median on a mesh, median-smoothed,
+/// bilinearly interpolated. A single global level cannot follow vignetting,
+/// gradients or the glow around a bright extended object, and every pixel of
+/// such a structure that crosses a global threshold used to become a "star".
+fn background_map(image: &[f32], width: usize, height: usize) -> Vec<f32> {
+    let xe = mesh_edges(width);
+    let ye = mesh_edges(height);
+    let (nx, ny) = (xe.len() - 1, ye.len() - 1);
+    let mut mesh = vec![f64::NAN; nx * ny];
+    let mut cell: Vec<f32> = Vec::with_capacity(MESH_CELL * MESH_CELL * 2);
+    for j in 0..ny {
+        for i in 0..nx {
+            cell.clear();
+            for y in ye[j]..ye[j + 1] {
+                let row = &image[y * width + xe[i]..y * width + xe[i + 1]];
+                cell.extend(row.iter().copied().filter(|v| v.is_finite()));
+            }
+            mesh[j * nx + i] = clipped_median(&mut cell);
+        }
+    }
+    expand_mesh(&mesh, &xe, &ye, width, height)
+}
+
+/// Median after three rounds of 3-sigma (MAD) clipping. NaN when empty.
+fn clipped_median(values: &mut Vec<f32>) -> f64 {
+    if values.is_empty() {
+        return f64::NAN;
+    }
+    for _ in 0..3 {
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+        let m = values[values.len() / 2] as f64;
+        let mut dev: Vec<f32> = values.iter().map(|v| ((*v as f64) - m).abs() as f32).collect();
+        dev.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+        let s = dev[dev.len() / 2] as f64 * MAD_TO_SIGMA;
+        if s <= 0.0 {
+            return m;
+        }
+        let before = values.len();
+        values.retain(|v| ((*v as f64) - m).abs() <= 3.0 * s);
+        if values.len() == before || values.is_empty() {
+            break;
+        }
+    }
+    if values.is_empty() {
+        return f64::NAN;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    values[values.len() / 2] as f64
+}
+
+/// Per-pixel detection level and noise: on each mesh cell, the median of the
+/// filtered image (P50) and its spread on the *bright* side, read at the
+/// quantile `upper_q` and scaled to sigma (`(q(upper_q) - P50) / z`, exact
+/// for Gaussian noise). Pixels flagged in `mask` are left out; a cell with
+/// too few unmasked pixels falls back to all of them.
+///
+/// The level matters: the clipped background of a skewed distribution sits
+/// below its median, so the filtered image is not centred on zero. The
+/// bright side matters more: raw, uncalibrated frames have a long bright tail
+/// from dark current and hot pixels, MAD sees only the symmetric core, and
+/// the tail is exactly what produces false detections.
+fn upper_noise_map(
+    detect: &[f32],
+    mask: Option<&[bool]>,
+    width: usize,
+    height: usize,
+    upper_q: f64,
+    z: f64,
+) -> (Vec<f32>, Vec<f32>) {
+    let xe = mesh_edges(width);
+    let ye = mesh_edges(height);
+    let (nx, ny) = (xe.len() - 1, ye.len() - 1);
+    let mut level = vec![f64::NAN; nx * ny];
+    let mut mesh = vec![f64::NAN; nx * ny];
+    let mut cell: Vec<f32> = Vec::with_capacity(MESH_CELL * MESH_CELL * 2);
+    for j in 0..ny {
+        for i in 0..nx {
+            let area = (ye[j + 1] - ye[j]) * (xe[i + 1] - xe[i]);
+            for use_mask in [true, false] {
+                cell.clear();
+                for y in ye[j]..ye[j + 1] {
+                    for x in xe[i]..xe[i + 1] {
+                        let k = y * width + x;
+                        let v = detect[k];
+                        if !v.is_finite() {
+                            continue;
+                        }
+                        if use_mask && mask.map_or(false, |m| m[k]) {
+                            continue;
+                        }
+                        cell.push(v);
+                    }
+                }
+                if mask.is_none() || !use_mask || cell.len() * 4 >= area {
+                    break;
+                }
+            }
+            if cell.is_empty() {
+                continue;
+            }
+            cell.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+            let q = |p: f64| cell[((cell.len() - 1) as f64 * p).round() as usize] as f64;
+            level[j * nx + i] = q(0.5);
+            mesh[j * nx + i] = ((q(upper_q) - q(0.5)) / z).max(0.0);
+        }
+    }
+    (
+        expand_mesh(&level, &xe, &ye, width, height),
+        expand_mesh(&mesh, &xe, &ye, width, height),
+    )
+}
+
+/// Mask of pixels belonging to bright sources (significance above
+/// `MASK_SIGMA` against a core-only noise estimate), each grown by half its
+/// own extent plus a few pixels so the wings are covered too.
+fn bright_source_mask(detect: &[f32], width: usize, height: usize, floor: f32) -> Vec<bool> {
+    let (level, core) = upper_noise_map(detect, None, width, height, 0.841_344_746, 1.0);
+    let sig: Vec<f32> = detect
+        .iter()
+        .zip(level.iter().zip(core.iter()))
+        .map(|(&d, (&l, &n))| (d - l) / n.max(floor))
+        .collect();
+    let labels = label_above_threshold(&sig, width, height, MASK_SIGMA);
+    let mut mask = vec![false; width * height];
+    for component in collect_components(&labels, detect, width, height) {
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+        for &(x, y) in component.pixels.iter() {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        let grow = (x1 - x0).max(y1 - y0) / 2 + MASK_GROW;
+        let (xs, xe) = (x0.saturating_sub(grow), (x1 + grow).min(width - 1));
+        let (ys, ye) = (y0.saturating_sub(grow), (y1 + grow).min(height - 1));
+        for y in ys..=ye {
+            mask[y * width + xs..=y * width + xe].iter_mut().for_each(|m| *m = true);
+        }
+    }
+    mask
+}
+
+/// 3x3 median; edge pixels use their available neighbours, NaNs ignored.
+fn median3x3(image: &[f32], width: usize, height: usize) -> Vec<f32> {
+    let mut out = vec![f32::NAN; width * height];
+    let mut buf = [0.0f32; 9];
+    for y in 0..height {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(height - 1);
+        for x in 0..width {
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(width - 1);
+            let mut n = 0usize;
+            for yy in y0..=y1 {
+                for xx in x0..=x1 {
+                    let v = image[yy * width + xx];
+                    if v.is_finite() {
+                        buf[n] = v;
+                        n += 1;
+                    }
+                }
+            }
+            if n == 0 {
+                continue;
+            }
+            let s = &mut buf[..n];
+            s.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+            out[y * width + x] = if n % 2 == 1 { s[n / 2] } else { 0.5 * (s[n / 2 - 1] + s[n / 2]) };
+        }
+    }
+    out
+}
+
+/// Separable Gaussian smoothing, truncated at 3 sigma, NaN-aware and
+/// renormalised at the edges.
+fn gaussian_smooth(image: &[f32], width: usize, height: usize, sigma: f64) -> Vec<f32> {
+    let r = (3.0 * sigma).ceil() as isize;
+    let kernel: Vec<f64> = (-r..=r).map(|k| (-0.5 * (k * k) as f64 / (sigma * sigma)).exp()).collect();
+    let pass = |src: &[f32], horizontal: bool| -> Vec<f32> {
+        let mut dst = vec![f32::NAN; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                let (mut s, mut w) = (0.0f64, 0.0f64);
+                for (ki, kv) in kernel.iter().enumerate() {
+                    let o = ki as isize - r;
+                    let (xx, yy) = if horizontal { (x as isize + o, y as isize) } else { (x as isize, y as isize + o) };
+                    if xx < 0 || yy < 0 || xx >= width as isize || yy >= height as isize {
+                        continue;
+                    }
+                    let v = src[yy as usize * width + xx as usize];
+                    if v.is_finite() {
+                        s += kv * v as f64;
+                        w += kv;
+                    }
+                }
+                if w > 0.0 {
+                    dst[y * width + x] = (s / w) as f32;
+                }
+            }
+        }
+        dst
+    };
+    let h = pass(image, true);
+    pass(&h, false)
+}
+
+fn median_finite(values: &[f32]) -> Option<f64> {
+    let mut v: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if v.is_empty() {
+        return None;
+    }
+    let mid = v.len() / 2;
+    let (_, m, _) = v.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    Some(*m as f64)
+}
+
+/// MAD-based sigma of the background-subtracted image, on a stride-sampled
+/// subset of at most ~100k pixels. Reported as the image "noise".
+fn robust_sigma(residual: &[f32]) -> f64 {
+    let target_samples = 100_000usize;
+    let stride = ((residual.len() + target_samples - 1) / target_samples).max(1);
+    let mut samples: Vec<f32> = residual
         .iter()
         .step_by(stride)
         .copied()
         .filter(|v| v.is_finite())
         .collect();
-
     if samples.is_empty() {
-        return (0.0, 0.0);
+        return 0.0;
     }
     samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
     let median = samples[samples.len() / 2] as f64;
-
     let mut deviations: Vec<f32> = samples
         .iter()
         .map(|v| ((*v as f64) - median).abs() as f32)
         .collect();
     deviations.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    let mad = deviations[deviations.len() / 2] as f64;
-    let sigma = mad * MAD_TO_SIGMA;
-    (median, sigma.max(f64::EPSILON))
+    deviations[deviations.len() / 2] as f64 * MAD_TO_SIGMA
 }
 
 fn label_above_threshold(image: &[f32], width: usize, height: usize, threshold: f32) -> Vec<u32> {
@@ -615,7 +1008,7 @@ pub(crate) fn metrics_to_json(metrics: &StarMetrics, max_returned: usize) -> Str
         out.push_str(&format!("\"eccentricity\":{}", finite(star.eccentricity)));
         out.push('}');
     }
-    out.push_str("],\"algorithm\":\"fixi-photometry-v1\"}");
+    out.push_str("],\"algorithm\":\"fixi-photometry-v2\"}");
     out
 }
 
@@ -937,6 +1330,60 @@ mod tests {
         }
     }
 
+    /// Regression test for raw, uncalibrated frames.
+    ///
+    /// A real 300 s frame from a cooled CCD with no dark subtracted has about
+    /// one pixel in eight carrying hundreds of ADU of excess, which gives the
+    /// pixel distribution a long bright tail, plus a background gradient. v1
+    /// estimated a symmetric MAD sigma from the core of that distribution and
+    /// thresholded single pixels against one global level, so every clump of
+    /// three hot pixels became a "star": thousands on this field.
+    #[test]
+    fn raw_frame_hot_pixels_and_gradient_are_not_stars() {
+        let (width, height) = (512usize, 512usize);
+        let sigma_truth = 2.5f64;
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        let mut image = vec![0.0f32; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                let gradient = 1000.0 + 400.0 * (x as f64 / width as f64) + 150.0 * (y as f64 / height as f64);
+                let mut v = gradient + 20.0 * rng.normal();
+                if rng.uniform() < 0.12 {
+                    // Exponential excess, mean 200 ADU: dark current tail.
+                    v += -200.0 * rng.uniform().max(1e-12).ln();
+                }
+                image[y * width + x] = v as f32;
+            }
+        }
+        let mut injected = 0usize;
+        let step = 56usize;
+        let mut y = step;
+        while y < height - step / 2 {
+            let mut x = step;
+            while x < width - step / 2 {
+                let flux = 4.0e4 * (10.0f64).powf(rng.uniform());
+                let peak = flux / (2.0 * PI * sigma_truth * sigma_truth);
+                add_gaussian(&mut image, width, x as f64 + rng.uniform(), y as f64 + rng.uniform(), sigma_truth, peak);
+                injected += 1;
+                x += step;
+            }
+            y += step;
+        }
+
+        let metrics = compute_star_metrics(&image, width, height, StarMetricsOptions::default()).expect("metrics");
+        let n = metrics.stars.len();
+        assert!(
+            n >= injected * 9 / 10 && n <= injected + injected / 10,
+            "raw frame: detected {n} stars, injected {injected}"
+        );
+        let expected_fwhm = FWHM_SIGMA * sigma_truth;
+        let fwhm = median_of(metrics.stars.iter().map(|s| s.fwhm).collect());
+        assert!(
+            (fwhm - expected_fwhm).abs() / expected_fwhm < 0.10,
+            "raw frame: median FWHM {fwhm:.3}, expected ~{expected_fwhm:.3}"
+        );
+    }
+
     #[test]
     fn flat_image_returns_zero_stars() {
         let width = 64usize;
@@ -970,6 +1417,6 @@ mod tests {
         assert!(json.contains("\"count\":1"));
         assert!(json.contains("\"hfr\""));
         assert!(json.contains("\"fwhm\""));
-        assert!(json.contains("\"algorithm\":\"fixi-photometry-v1\""));
+        assert!(json.contains("\"algorithm\":\"fixi-photometry-v2\""));
     }
 }

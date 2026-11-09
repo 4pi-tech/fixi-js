@@ -22,6 +22,7 @@ All fixtures were copied from local source files under:
 | `fits/arc001.fts` | fits | 23040 | `e9d9ca1fccc5c29bfa2f851866564e4b37698676b9e0865a4ed3fa21dae2225b` |
 | `fits/M31.fits` | fits | 43200 | `6fa2bdb70fc3cedb02bb80cb03eeae6e85de4e875a9d52d670e5e0d88daaef3d` |
 | `fits/WFPC2ASSNu5780205bx.fits` | fits | 63360 | `9851bc2bf9a42008ea606ec532d04900b60865daaff2f233e5c8565dac56ad5f` |
+| `fits/WEO-M57-Ha-raw-crop.fits` | fits | 2102400 | `4dd4bdb0542849404f1a0be3b020fbed0530f4aea8eba239b21cdae8676d949f` |
 | `compressed/V10320.fits.gz` | gzip | 7503 | `3a1617398519f5c5c5f5f93172ef75cacfcd0cf9a0f9e36daedd1be2c642b380` |
 | `compressed/W10320.fits.bz2` | bzip2 | 7816 | `3874ae271ca2d1cdb85d1f5310c6a0d774403c2b11e5efc8c3f89e5e65598ccd` |
 | `xisf/MasterDark480s2x2.xisf` | xisf | 16961792 | `73bb5e0e4090f889b57635c7eaa9fbd0987b6950308e096cb1166464fd089d03` |

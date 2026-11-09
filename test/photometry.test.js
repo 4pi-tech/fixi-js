@@ -1,5 +1,30 @@
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const path = require("node:path");
+
+// Minimal reader for a single-HDU integer/float FITS image (test-only).
+function readPrimaryImage(buf) {
+  const header = {};
+  let off = 0;
+  for (;;) {
+    const card = buf.toString("latin1", off, off + 80);
+    off += 80;
+    const key = card.slice(0, 8).trim();
+    if (key === "END") break;
+    if (card[8] === "=") header[key] = card.slice(10).split("/")[0].replace(/'/g, "").trim();
+  }
+  off = Math.ceil(off / 2880) * 2880;
+  const width = Number(header.NAXIS1);
+  const height = Number(header.NAXIS2);
+  const bitpix = Number(header.BITPIX);
+  const bzero = Number(header.BZERO || 0);
+  const bscale = Number(header.BSCALE || 1);
+  const n = Math.abs(bitpix) / 8;
+  const read = { 16: "readInt16BE", 32: "readInt32BE", "-32": "readFloatBE", "-64": "readDoubleBE" }[bitpix];
+  const data = new Float32Array(width * height);
+  for (let i = 0; i < data.length; i += 1) data[i] = buf[read](off + i * n) * bscale + bzero;
+  return { data, width, height };
+}
 
 function addGaussian(image, width, height, cx, cy, sigma, peak) {
   const r = Math.ceil(4 * sigma);
@@ -41,7 +66,7 @@ async function run() {
   });
 
   assert.equal(metrics.count, truth.length, "count should match injected stars");
-  assert.equal(metrics.algorithm, "fixi-photometry-v1");
+  assert.equal(metrics.algorithm, "fixi-photometry-v2");
   assert.ok(metrics.background > 90 && metrics.background < 110, "background near pedestal");
 
   // FWHM expected for sigma=1.6: 2*sqrt(2 ln 2) * 1.6 ~ 3.77
@@ -82,6 +107,28 @@ async function run() {
   const flat = new Float32Array(64 * 64).fill(50);
   const flatMetrics = await Fixi.computeStarMetrics(flat, 64, 64);
   assert.equal(flatMetrics.count, 0, "flat field returns no stars");
+
+  // 3) Real raw frame: uncalibrated 300 s H-alpha exposure of M57 (no dark,
+  //    no flat). About one pixel in eight carries hundreds of ADU of excess
+  //    dark current, the bright-side noise varies across the chip, and the
+  //    nebula is a large extended source. fixi-photometry-v1 thresholded a
+  //    single global median + MAD level and reported 1631 "stars" here (and
+  //    45868 on the full frame). Visual inspection finds ~20-30 real ones.
+  const raw = readPrimaryImage(
+    fs.readFileSync(path.join(__dirname, "data", "fits", "WEO-M57-Ha-raw-crop.fits"))
+  );
+  assert.equal(raw.width, 1024);
+  const rawMetrics = await Fixi.computeStarMetrics(raw.data, raw.width, raw.height);
+  assert.ok(
+    rawMetrics.count >= 12 && rawMetrics.count <= 45,
+    `raw M57 frame: expected ~20-30 stars, got ${rawMetrics.count}`
+  );
+  // Stars on this frame are ~6-8 px FWHM. Noise blobs measured in a 12 px
+  // aperture come out at 15-20 px, so the median is a check on purity too.
+  assert.ok(
+    rawMetrics.fwhm.median > 5 && rawMetrics.fwhm.median < 10,
+    `raw M57 frame: fwhm.median ${rawMetrics.fwhm.median} should be ~6-8 px`
+  );
 
   console.log(
     `photometry: ${metrics.count} stars, hfr=${metrics.hfr.median.toFixed(2)}, fwhm=${metrics.fwhm.median.toFixed(2)}`
