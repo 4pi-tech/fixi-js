@@ -1,22 +1,32 @@
 namespace FixiWasmRuntime {
+  // Handle-based ABI of rust/fixi-wasm. Functions return i32: > 0 a handle,
+  // 0 success, < 0 an error code; `errOut` receives the handle of a JSON
+  // error buffer {code, message}.
   interface WasmExports {
     memory: WebAssembly.Memory;
     fixi_version_ptr(): number;
     fixi_version_len(): number;
     fixi_alloc(len: number): number;
     fixi_dealloc(ptr: number, len: number): void;
-    fixi_parse_summary(ptr: number, len: number, strict: number): number;
-    fixi_extract_image(ptr: number, len: number, hduIndex: number, strict: number): number;
-    fixi_compute_zscale(
+    fixi_doc_open(ptr: number, len: number, flags: number, errOut: number): number;
+    fixi_doc_close(doc: number): number;
+    fixi_doc_summary(doc: number): number;
+    fixi_doc_read_image(doc: number, index: number, optsPtr: number, optsLen: number, errOut: number): number;
+    fixi_img_meta(img: number): number;
+    fixi_img_data_ptr(img: number): number;
+    fixi_img_data_len(img: number): number;
+    fixi_img_free(img: number): number;
+    fixi_zscale(
       ptr: number,
       len: number,
       width: number,
       height: number,
       contrast: number,
       numsamples: number,
-      perline: number
+      perline: number,
+      errOut: number
     ): number;
-    fixi_compute_star_metrics(
+    fixi_star_metrics(
       ptr: number,
       len: number,
       width: number,
@@ -25,14 +35,12 @@ namespace FixiWasmRuntime {
       minSize: number,
       maxSize: number,
       maxRadius: number,
-      maxStarsReturned: number
+      maxStarsReturned: number,
+      errOut: number
     ): number;
-    fixi_last_json_ptr(): number;
-    fixi_last_json_len(): number;
-    fixi_last_image_ptr(): number;
-    fixi_last_image_len(): number;
-    fixi_last_error_ptr(): number;
-    fixi_last_error_len(): number;
+    fixi_buf_ptr(buf: number): number;
+    fixi_buf_len(buf: number): number;
+    fixi_buf_free(buf: number): number;
   }
 
   let wasmExports: WasmExports | null = null;
@@ -180,11 +188,12 @@ namespace FixiWasmRuntime {
     const instantiated = hasDOM() ? await loadWasmInBrowser(wasmURL) : await loadWasmInNode(wasmURL);
     const exports = instantiated.instance.exports as unknown as WasmExports;
 
-    if (!exports || typeof exports.fixi_parse_summary !== "function") {
+    if (!exports || typeof exports.fixi_doc_open !== "function") {
       throw new Error("fixi_core.wasm does not expose the expected ABI");
     }
 
     wasmExports = exports;
+    errOutPtr = 0;
     resolvedBaseURL = baseURL;
     return exports;
   }
@@ -206,26 +215,98 @@ namespace FixiWasmRuntime {
     return decoder.decode(view);
   }
 
-  function readLastError(): string {
+  // Scratch u32 for `errOut`, allocated once per instance.
+  let errOutPtr = 0;
+
+  function errOut(): number {
     const exports = currentExports();
-    return readUtf8FromMemory(exports.fixi_last_error_ptr(), exports.fixi_last_error_len());
+    if (!errOutPtr) {
+      errOutPtr = exports.fixi_alloc(4);
+    }
+    new DataView(exports.memory.buffer).setUint32(errOutPtr, 0, true);
+    return errOutPtr;
   }
 
-  function withInputBuffer<T>(bytes: Uint8Array, fn: (ptr: number, len: number) => T): T {
+  // Reads a buffer handle as UTF-8 and frees it.
+  function takeBuffer(buf: number): string {
+    const exports = currentExports();
+    try {
+      return readUtf8FromMemory(exports.fixi_buf_ptr(buf), exports.fixi_buf_len(buf));
+    } finally {
+      exports.fixi_buf_free(buf);
+    }
+  }
+
+  function takeJson(buf: number, what: string): any {
+    if (buf <= 0) {
+      throw new Error(`${what}: invalid handle (code ${buf})`);
+    }
+    const text = takeBuffer(buf);
+    try {
+      return JSON.parse(text);
+    } catch (_error) {
+      throw new Error(`unable to parse ${what} JSON returned by WASM runtime`);
+    }
+  }
+
+  // Turns a negative return code into an Error carrying the Rust message.
+  function check(rc: number, fallback: string): number {
+    if (rc > 0 || rc === 0) {
+      return rc;
+    }
+    const exports = currentExports();
+    let errBuf = 0;
+    if (errOutPtr) {
+      const view = new DataView(exports.memory.buffer);
+      errBuf = view.getUint32(errOutPtr, true);
+      view.setUint32(errOutPtr, 0, true);
+    }
+    let message = fallback;
+    let code = "unknown";
+    if (errBuf) {
+      try {
+        const parsed = JSON.parse(takeBuffer(errBuf));
+        message = String(parsed.message || fallback);
+        code = String(parsed.code || code);
+      } catch (_error) {
+        // keep the fallback message
+      }
+    }
+    const error: any = new Error(message);
+    error.code = code;
+    error.rc = rc;
+    throw error;
+  }
+
+  // Copies `bytes` into a fresh WASM block; ownership of the block is the
+  // caller's (hand it to fixi_doc_open, or fixi_dealloc it).
+  function copyIn(bytes: Uint8Array): number {
     const exports = currentExports();
     const ptr = exports.fixi_alloc(bytes.length);
     if (!ptr) {
       throw new Error("unable to allocate WASM input buffer");
     }
-
-    try {
-      const mem = new Uint8Array(exports.memory.buffer, ptr, bytes.length);
-      mem.set(bytes);
-      return fn(ptr, bytes.length);
-    } finally {
-      exports.fixi_dealloc(ptr, bytes.length);
-    }
+    new Uint8Array(exports.memory.buffer, ptr, bytes.length).set(bytes);
+    counters.bytesCopiedIn += bytes.length;
+    return ptr;
   }
+
+  const counters = { documentsOpened: 0, documentsClosed: 0, bytesCopiedIn: 0 };
+
+  const registry: any =
+    typeof (globalThis as any).FinalizationRegistry === "function"
+      ? new (globalThis as any).FinalizationRegistry((held: { kind: string; handle: number }) => {
+          // Safety net only: normal paths close explicitly.
+          if (!wasmExports) {
+            return;
+          }
+          if (held.kind === "doc") {
+            wasmExports.fixi_doc_close(held.handle);
+          } else {
+            wasmExports.fixi_img_free(held.handle);
+          }
+        })
+      : null;
 
   export function init(options?: FixiInitOptions): Promise<WasmExports> {
     if (wasmExports) {
@@ -255,104 +336,221 @@ namespace FixiWasmRuntime {
     return readUtf8FromMemory(exports.fixi_version_ptr(), exports.fixi_version_len());
   }
 
-  export function parseSummary(bytes: Uint8Array, strict: boolean): string {
-    const exports = currentExports();
+  /** A decoded image kept in WASM memory; free it when done. */
+  export class WasmImage {
+    private handle: number;
 
-    const rc = withInputBuffer(bytes, (ptr, len) => exports.fixi_parse_summary(ptr, len, strict ? 1 : 0));
-    if (rc !== 0) {
-      throw new Error(readLastError() || "unknown FITS summary parse error");
+    constructor(handle: number) {
+      this.handle = handle;
+      if (registry) {
+        registry.register(this, { kind: "img", handle }, this);
+      }
     }
 
-    return readUtf8FromMemory(exports.fixi_last_json_ptr(), exports.fixi_last_json_len());
+    private live(): number {
+      if (!this.handle) {
+        throw new Error("WasmImage used after free()");
+      }
+      return this.handle;
+    }
+
+    metaJson(): string {
+      const buf = currentExports().fixi_img_meta(this.live());
+      check(buf, "invalid image handle");
+      return takeBuffer(buf);
+    }
+
+    /** Pixels copied into a JS-owned array (WASM memory may grow and detach views). */
+    copyData(): Float32Array {
+      const exports = currentExports();
+      const ptr = exports.fixi_img_data_ptr(this.live());
+      const len = exports.fixi_img_data_len(this.handle);
+      if (!ptr || len <= 0) {
+        return new Float32Array(0);
+      }
+      return new Float32Array(new Float32Array(exports.memory.buffer, ptr, len));
+    }
+
+    /** zscale on the pixels in place, without a round trip through JS. */
+    zscale(width: number, height: number, options: any): any {
+      const exports = currentExports();
+      const ptr = exports.fixi_img_data_ptr(this.live());
+      const len = exports.fixi_img_data_len(this.handle);
+      return runZscale(ptr, len, width, height, options);
+    }
+
+    /** Star metrics on the pixels in place, without a round trip through JS. */
+    starMetrics(width: number, height: number, options: any): any {
+      const exports = currentExports();
+      const ptr = exports.fixi_img_data_ptr(this.live());
+      const len = exports.fixi_img_data_len(this.handle);
+      return runStarMetrics(ptr, len, width, height, options);
+    }
+
+    free(): void {
+      if (!this.handle) {
+        return;
+      }
+      if (registry) {
+        registry.unregister(this);
+      }
+      currentExports().fixi_img_free(this.handle);
+      this.handle = 0;
+    }
   }
 
+  /** A FITS / XISF file copied once into WASM memory and parsed once. */
+  export class WasmDocument {
+    private handle: number;
+
+    private constructor(handle: number) {
+      this.handle = handle;
+      if (registry) {
+        registry.register(this, { kind: "doc", handle }, this);
+      }
+    }
+
+    static open(bytes: Uint8Array, strict: boolean): WasmDocument {
+      const exports = currentExports();
+      if (!bytes || bytes.length === 0) {
+        throw new Error("input buffer is empty");
+      }
+      const ptr = copyIn(bytes);
+      // fixi_doc_open owns the block from here on, success or not.
+      const handle = check(
+        exports.fixi_doc_open(ptr, bytes.length, strict ? 1 : 0, errOut()),
+        "unknown FITS parse error"
+      );
+      counters.documentsOpened += 1;
+      return new WasmDocument(handle);
+    }
+
+    get isOpen(): boolean {
+      return this.handle > 0;
+    }
+
+    private live(): number {
+      if (!this.handle) {
+        throw new Error("WasmDocument used after close()");
+      }
+      return this.handle;
+    }
+
+    summaryJson(): string {
+      const buf = currentExports().fixi_doc_summary(this.live());
+      check(buf, "invalid document handle");
+      return takeBuffer(buf);
+    }
+
+    readImageHandle(index: number): WasmImage {
+      const img = check(
+        currentExports().fixi_doc_read_image(this.live(), index, 0, 0, errOut()),
+        "unknown FITS extraction error"
+      );
+      return new WasmImage(img);
+    }
+
+    readImage(index: number): { metaJson: string; image: Float32Array } {
+      const img = this.readImageHandle(index);
+      try {
+        return { metaJson: img.metaJson(), image: img.copyData() };
+      } finally {
+        img.free();
+      }
+    }
+
+    close(): void {
+      if (!this.handle) {
+        return;
+      }
+      if (registry) {
+        registry.unregister(this);
+      }
+      currentExports().fixi_doc_close(this.handle);
+      this.handle = 0;
+      counters.documentsClosed += 1;
+    }
+  }
+
+  export function openDocument(bytes: Uint8Array, strict: boolean): WasmDocument {
+    return WasmDocument.open(bytes, strict);
+  }
+
+  /** One-shot summary; prefer a cached WasmDocument for repeated access. */
+  export function parseSummary(bytes: Uint8Array, strict: boolean): string {
+    const doc = WasmDocument.open(bytes, strict);
+    try {
+      return doc.summaryJson();
+    } finally {
+      doc.close();
+    }
+  }
+
+  /** One-shot image read; prefer a cached WasmDocument for repeated access. */
   export function extractImage(
     bytes: Uint8Array,
     hduIndex: number,
     strict: boolean
   ): { metaJson: string; image: Float32Array } {
-    const exports = currentExports();
-
-    const rc = withInputBuffer(bytes, (ptr, len) =>
-      exports.fixi_extract_image(ptr, len, hduIndex, strict ? 1 : 0)
-    );
-
-    if (rc !== 0) {
-      throw new Error(readLastError() || "unknown FITS extraction error");
+    const doc = WasmDocument.open(bytes, strict);
+    try {
+      return doc.readImage(hduIndex);
+    } finally {
+      doc.close();
     }
-
-    const metaJson = readUtf8FromMemory(exports.fixi_last_json_ptr(), exports.fixi_last_json_len());
-
-    const imagePtr = exports.fixi_last_image_ptr();
-    const imageLen = exports.fixi_last_image_len();
-    let image = new Float32Array(0);
-
-    if (imagePtr && imageLen > 0) {
-      const view = new Float32Array(exports.memory.buffer, imagePtr, imageLen);
-      image = new Float32Array(view);
-    }
-
-    return { metaJson, image };
   }
 
-  export function computeZscale(
-    data: ArrayLike<number>,
-    width: number,
-    height: number,
-    options: any
-  ): { z1: number; z2: number; samples: number; algorithm: string } {
+  // Runs `fn` on a WASM copy of `data` as f32 (non-finite values become NaN).
+  function withFloatInput<T>(data: ArrayLike<number>, fn: (ptr: number, len: number) => T): T {
     const exports = currentExports();
-    if (!data || typeof (data as any).length !== "number") {
-      throw new Error("computeZscale() requires array-like image data");
-    }
-
     const len = Math.max(0, Math.trunc((data as any).length || 0));
-    const floatData = new Float32Array(len);
-    for (let i = 0; i < len; i += 1) {
-      const value = Number((data as any)[i]);
-      floatData[i] = Number.isFinite(value) ? value : Number.NaN;
+    if (len === 0) {
+      return fn(0, 0);
     }
+    const ptr = exports.fixi_alloc(len * 4);
+    if (!ptr) {
+      throw new Error("unable to allocate WASM input buffer");
+    }
+    try {
+      const view = new Float32Array(exports.memory.buffer, ptr, len);
+      if (data instanceof Float32Array) {
+        view.set(data);
+      } else {
+        for (let i = 0; i < len; i += 1) {
+          const value = Number((data as any)[i]);
+          view[i] = Number.isFinite(value) ? value : Number.NaN;
+        }
+      }
+      return fn(ptr, len);
+    } finally {
+      exports.fixi_dealloc(ptr, len * 4);
+    }
+  }
 
-    const bytes = new Uint8Array(floatData.buffer);
+  function runZscale(ptr: number, len: number, width: number, height: number, options: any): any {
+    const exports = currentExports();
     const contrast = Number(options && options.contrast);
     const numsamples = Number(options && options.numsamples);
     const perline = Number(options && options.perline);
-    const safeContrast = Number.isFinite(contrast) ? contrast : 0.25;
-    const safeSamples = Number.isFinite(numsamples) ? Math.trunc(numsamples) : 600;
-    const safePerline = Number.isFinite(perline) ? Math.trunc(perline) : 120;
-    const safeWidth = Number.isFinite(Number(width)) ? Math.trunc(Number(width)) : 0;
-    const safeHeight = Number.isFinite(Number(height)) ? Math.trunc(Number(height)) : 0;
-
-    const rc = withInputBuffer(bytes, (ptr, inputLen) =>
-      exports.fixi_compute_zscale(
+    const buf = check(
+      exports.fixi_zscale(
         ptr,
-        inputLen,
-        safeWidth,
-        safeHeight,
-        safeContrast,
-        safeSamples,
-        safePerline
-      )
+        len,
+        Math.max(0, Math.trunc(Number(width) || 0)),
+        Math.max(0, Math.trunc(Number(height) || 0)),
+        Number.isFinite(contrast) ? contrast : 0.25,
+        Number.isFinite(numsamples) ? Math.max(0, Math.trunc(numsamples)) : 600,
+        Number.isFinite(perline) ? Math.max(0, Math.trunc(perline)) : 120,
+        errOut()
+      ),
+      "unknown zscale error"
     );
-
-    if (rc !== 0) {
-      throw new Error(readLastError() || "unknown zscale error");
-    }
-
-    const json = readUtf8FromMemory(exports.fixi_last_json_ptr(), exports.fixi_last_json_len());
-    let parsed: any;
-    try {
-      parsed = JSON.parse(json);
-    } catch (error) {
-      throw new Error("unable to parse zscale response from WASM runtime");
-    }
-
+    const parsed = takeJson(buf, "zscale");
     const z1 = Number(parsed && parsed.z1);
     const z2 = Number(parsed && parsed.z2);
     if (!Number.isFinite(z1) || !Number.isFinite(z2)) {
       throw new Error("invalid zscale values returned by WASM runtime");
     }
-
     return {
       z1,
       z2,
@@ -361,61 +559,54 @@ namespace FixiWasmRuntime {
     };
   }
 
-  export function computeStarMetrics(
+  function runStarMetrics(ptr: number, len: number, width: number, height: number, options: any): any {
+    const exports = currentExports();
+    const opts = options || {};
+    const pick = (value: any, fallback: number) => (Number.isFinite(Number(value)) ? Number(value) : fallback);
+    const buf = check(
+      exports.fixi_star_metrics(
+        ptr,
+        len,
+        Math.max(0, Math.trunc(Number(width) || 0)),
+        Math.max(0, Math.trunc(Number(height) || 0)),
+        pick(opts.sigmaThreshold, 5.0),
+        Math.max(0, Math.trunc(pick(opts.minSize, 3))),
+        Math.max(0, Math.trunc(pick(opts.maxSize, 1024))),
+        pick(opts.maxRadius, 12.0),
+        Math.max(0, Math.trunc(pick(opts.maxStarsReturned, 500))),
+        errOut()
+      ),
+      "unknown star metrics error"
+    );
+    return takeJson(buf, "star metrics");
+  }
+
+  export function computeZscale(
     data: ArrayLike<number>,
     width: number,
     height: number,
     options: any
-  ): any {
-    const exports = currentExports();
+  ): { z1: number; z2: number; samples: number; algorithm: string } {
+    if (!data || typeof (data as any).length !== "number") {
+      throw new Error("computeZscale() requires array-like image data");
+    }
+    return withFloatInput(data, (ptr, len) => runZscale(ptr, len, width, height, options));
+  }
+
+  export function computeStarMetrics(data: ArrayLike<number>, width: number, height: number, options: any): any {
     if (!data || typeof (data as any).length !== "number") {
       throw new Error("computeStarMetrics() requires array-like image data");
     }
+    return withFloatInput(data, (ptr, len) => runStarMetrics(ptr, len, width, height, options));
+  }
 
-    const len = Math.max(0, Math.trunc((data as any).length || 0));
-    const floatData = new Float32Array(len);
-    for (let i = 0; i < len; i += 1) {
-      const value = Number((data as any)[i]);
-      floatData[i] = Number.isFinite(value) ? value : Number.NaN;
-    }
+  /** Counters for tests: documents opened / closed, bytes copied into WASM. */
+  export function stats(): { documentsOpened: number; documentsClosed: number; bytesCopiedIn: number } {
+    return Object.assign({}, counters);
+  }
 
-    const bytes = new Uint8Array(floatData.buffer);
-    const opts = options || {};
-    const sigmaThreshold = Number.isFinite(Number(opts.sigmaThreshold))
-      ? Number(opts.sigmaThreshold)
-      : 5.0;
-    const minSize = Number.isFinite(Number(opts.minSize)) ? Math.trunc(Number(opts.minSize)) : 3;
-    const maxSize = Number.isFinite(Number(opts.maxSize)) ? Math.trunc(Number(opts.maxSize)) : 1024;
-    const maxRadius = Number.isFinite(Number(opts.maxRadius)) ? Number(opts.maxRadius) : 12.0;
-    const maxStarsReturned = Number.isFinite(Number(opts.maxStarsReturned))
-      ? Math.trunc(Number(opts.maxStarsReturned))
-      : 500;
-    const safeWidth = Math.max(0, Math.trunc(Number(width)));
-    const safeHeight = Math.max(0, Math.trunc(Number(height)));
-
-    const rc = withInputBuffer(bytes, (ptr, inputLen) =>
-      exports.fixi_compute_star_metrics(
-        ptr,
-        inputLen,
-        safeWidth,
-        safeHeight,
-        sigmaThreshold,
-        minSize,
-        maxSize,
-        maxRadius,
-        maxStarsReturned
-      )
-    );
-
-    if (rc !== 0) {
-      throw new Error(readLastError() || "unknown star metrics error");
-    }
-
-    const json = readUtf8FromMemory(exports.fixi_last_json_ptr(), exports.fixi_last_json_len());
-    try {
-      return JSON.parse(json);
-    } catch (error) {
-      throw new Error("unable to parse star metrics response from WASM runtime");
-    }
+  /** Current size of WASM linear memory, in bytes. */
+  export function memoryBytes(): number {
+    return currentExports().memory.buffer.byteLength;
   }
 }

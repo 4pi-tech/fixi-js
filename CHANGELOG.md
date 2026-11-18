@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.9.0
+
+Pure Rust library crate and a thin, handle-based WASM binding (spec 6).
+The public `Fixi.*` API is unchanged.
+
+- `rust/fixi-core` is split into a Cargo workspace:
+  - `fixi`: the library. `Document` (parse once, read many), `Hdu`,
+    `Header`, `Image`, `zscale`, `star_metrics`; typed `Error` naming the HDU
+    and keyword; `Warning { code, hdu, message }`. `#![forbid(unsafe_code)]`,
+    no global state, no JSON. Features `xisf`, `analysis`, `serde`; the FITS
+    core alone builds for `wasm32-unknown-unknown` with no default features.
+  - `fixi-wasm`: the binding, still shipped as `dist/fixi_core.wasm`. All
+    `unsafe` and all JSON (`serde_json`) live here.
+  - `fixi-crosscheck`: native comparison with cfitsio via `fitsio` (HDU
+    kinds, shapes, `BITPIX`, every pixel, NaN masks). Run with
+    `npm run test:crosscheck`; a CI job runs it on Ubuntu.
+- New WASM ABI with handles instead of "last result" globals:
+  `fixi_doc_open` takes ownership of the bytes (no extra copy),
+  `fixi_doc_summary`, `fixi_doc_read_image`, `fixi_img_meta` /
+  `fixi_img_data_ptr` / `fixi_img_data_len` / `fixi_img_free`,
+  `fixi_zscale`, `fixi_star_metrics` (on an image's pixels in place, no round
+  trip through JS), `fixi_buf_*`. Errors come back as `{code, message}` in a
+  buffer handle. Handles are never reused. The old exports
+  (`fixi_parse_summary`, `fixi_extract_image`, `fixi_compute_*`,
+  `fixi_last_*`) are removed; nothing outside this package called them.
+- The TypeScript side keeps one WASM document per source and compliance
+  mode: a file is copied into WASM memory once, however many HDUs are read.
+  A `FinalizationRegistry` frees documents and images that are dropped
+  without being closed.
+- JSON shapes are unchanged, checked against snapshots recorded from 0.8.0
+  (`test/data/snapshots/json-v1.json`). Additive: `warnings` in the summary
+  and `hdu` in each warning. Error messages are reworded and now carry a
+  `code` property.
+- Malformed FITS cards with invalid UTF-8 no longer risk a panic (keyword and
+  value areas are decoded separately); zstd / zlib blocks cannot inflate past
+  their declared size. A seeded fuzz-style test feeds truncated, bit-flipped
+  and random input to the parser.
+
 ## 0.8.0
 
 FITS `BLANK` is honoured and NaN is handled consistently (spec 2).

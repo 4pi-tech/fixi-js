@@ -1,4 +1,4 @@
 node_modules/
-rust/fixi-core/target/
+rust/target/
 dist/
 .DS_Store

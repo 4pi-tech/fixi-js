@@ -125,4 +125,6 @@ interface FixiCacheEntry {
   parsedHdus: FixiParsedHdu[];
   compression: string;
   vfile?: string;
+  /** Parsed documents kept in WASM memory, one per compliance mode used. */
+  documents: { strict?: FixiWasmRuntime.WasmDocument; compat?: FixiWasmRuntime.WasmDocument };
 }

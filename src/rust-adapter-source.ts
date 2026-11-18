@@ -213,7 +213,16 @@ namespace FixiRustAdapterSource {
     await FixiWasmRuntime.init();
     const sourceBytes = await readSourceBytes(source);
     const decoded = await maybeDecompress(sourceBytes);
-    const summaryRaw = FixiWasmRuntime.parseSummary(decoded.bytes, strict);
+    // The file is copied into WASM memory once per compliance mode and kept
+    // there: later reads query the same parsed document.
+    const document = FixiWasmRuntime.openDocument(decoded.bytes, strict);
+    let summaryRaw: string;
+    try {
+      summaryRaw = document.summaryJson();
+    } catch (error) {
+      document.close();
+      throw error;
+    }
     const isXisf = isXisfBytes(decoded.bytes);
     const parsedHdus = isXisf ? [] : FixiFitsTable.parseFitsHdus(decoded.bytes);
     const vfile = FixiRustAdapterVfs.registerSourceFile(source, decoded.bytes);
@@ -225,8 +234,33 @@ namespace FixiRustAdapterSource {
       summary: normalizeSummary(summaryRaw),
       parsedHdus,
       compression: decoded.compression,
-      vfile
+      vfile,
+      documents: strict ? { strict: document } : { compat: document }
     };
+  }
+
+  /** The cached WASM document for this compliance mode, opened on first use. */
+  export function getDocument(cache: FixiCacheEntry, strict: boolean): FixiWasmRuntime.WasmDocument {
+    const key = strict ? "strict" : "compat";
+    let document = cache.documents[key];
+    if (!document || !document.isOpen) {
+      document = FixiWasmRuntime.openDocument(cache.bytes, strict);
+      cache.documents[key] = document;
+    }
+    return document;
+  }
+
+  function closeDocuments(cache: FixiCacheEntry | undefined): void {
+    if (!cache || !cache.documents) {
+      return;
+    }
+    for (const key of ["strict", "compat"] as const) {
+      const document = cache.documents[key];
+      if (document) {
+        document.close();
+      }
+    }
+    cache.documents = {};
   }
 
   export async function getCacheEntry(source: any, strict: boolean): Promise<FixiCacheEntry> {
@@ -262,12 +296,14 @@ namespace FixiRustAdapterSource {
     if (typeof source === "object") {
       cached = FixiRustAdapterShared.objectCache.get(source);
       FixiRustAdapterShared.objectCache.delete(source);
+      closeDocuments(cached);
       FixiRustAdapterVfs.removeSourceFile(cached && cached.vfile);
       return;
     }
     if (typeof source === "string") {
       cached = FixiRustAdapterShared.stringCache.get(source);
       FixiRustAdapterShared.stringCache.delete(source);
+      closeDocuments(cached);
       FixiRustAdapterVfs.removeSourceFile(cached && cached.vfile);
     }
   }

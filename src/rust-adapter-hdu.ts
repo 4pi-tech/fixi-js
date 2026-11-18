@@ -139,7 +139,7 @@ namespace FixiRustAdapterHdu {
 
   async function extractImage(cache: FixiCacheEntry, hduIndex: number, strict: boolean): Promise<FixiImageResult> {
     await FixiWasmRuntime.init();
-    const extracted = FixiWasmRuntime.extractImage(cache.bytes, hduIndex, strict);
+    const extracted = FixiRustAdapterSource.getDocument(cache, strict).readImage(hduIndex);
 
     let meta: any;
     try {

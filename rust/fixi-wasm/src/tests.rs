@@ -1,0 +1,240 @@
+//! Native tests of the ABI: handles, ownership hand-over, JSON shapes.
+
+use super::*;
+
+fn open(bytes: &[u8], strict: bool) -> (i32, u32) {
+    let ptr = fixi_alloc(bytes.len());
+    // SAFETY: test-only; `ptr` holds `bytes.len()` writable bytes.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    let mut err = 0u32;
+    let doc = fixi_doc_open(ptr, bytes.len(), u32::from(strict), &mut err);
+    (doc, err)
+}
+
+fn take_buf(buf: i32) -> Json {
+    assert!(buf > 0, "expected a buffer handle, got {buf}");
+    // SAFETY: test-only; the buffer is alive until freed below.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(fixi_buf_ptr(buf), fixi_buf_len(buf)) }.to_vec();
+    assert_eq!(fixi_buf_free(buf), 0);
+    serde_json::from_slice(&bytes).expect("valid JSON")
+}
+
+fn card(line: &str) -> Vec<u8> {
+    let mut out = line.as_bytes().to_vec();
+    out.resize(80, b' ');
+    out
+}
+
+fn small_fits(extra: &[&str], values: &[i16]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend(card("SIMPLE  =                    T"));
+    out.extend(card("BITPIX  =                   16"));
+    out.extend(card("NAXIS   =                    2"));
+    out.extend(card(&format!("NAXIS1  = {:>20}", values.len())));
+    out.extend(card("NAXIS2  =                    1"));
+    for line in extra {
+        out.extend(card(line));
+    }
+    out.extend(card("END"));
+    out.resize(2880, b' ');
+    for v in values {
+        out.extend(v.to_be_bytes());
+    }
+    out.resize(5760, 0);
+    out
+}
+
+#[test]
+fn open_read_close_round_trip() {
+    let (doc, err) = open(
+        &small_fits(&["BLANK   =                   -1"], &[1, -1, 3, 4]),
+        true,
+    );
+    assert!(doc > 0 && err == 0);
+
+    let summary = take_buf(fixi_doc_summary(doc));
+    assert_eq!(summary["hdus"][0]["kind"], "image");
+    assert_eq!(summary["hdus"][0]["axes"], json!([4, 1]));
+    assert_eq!(summary["warnings"], json!([]));
+    assert!(summary.get("format").is_none());
+
+    let mut err = 0u32;
+    let img = fixi_doc_read_image(doc, 0, std::ptr::null(), 0, &mut err);
+    assert!(img > 0 && err == 0);
+    let meta = take_buf(fixi_img_meta(img));
+    assert_eq!(meta["bitpix"], -32);
+    assert_eq!(meta["blankCount"], 1);
+    assert_eq!(meta["dmin"], 1.0);
+    assert_eq!(meta["header"]["FIXI_ORIG_BITPIX"], 16);
+    assert_eq!(fixi_img_data_len(img), 4);
+    // SAFETY: test-only; the image is alive.
+    let data = unsafe { std::slice::from_raw_parts(fixi_img_data_ptr(img), 4) };
+    assert!(data[1].is_nan() && data[3] == 4.0);
+
+    assert_eq!(fixi_img_free(img), 0);
+    assert_eq!(fixi_doc_close(doc), 0);
+}
+
+#[test]
+fn stale_handles_are_errors_and_never_reused() {
+    let (a, _) = open(&small_fits(&[], &[1, 2]), true);
+    assert_eq!(fixi_doc_close(a), 0);
+    assert_eq!(fixi_doc_close(a), ERR_INVALID_HANDLE, "double close");
+    assert_eq!(fixi_doc_summary(a), ERR_INVALID_HANDLE, "use after close");
+    let mut err = 0u32;
+    assert_eq!(
+        fixi_doc_read_image(a, 0, std::ptr::null(), 0, &mut err),
+        ERR_INVALID_HANDLE
+    );
+    assert_eq!(take_buf(err as i32)["code"], "invalid_handle");
+
+    let (b, _) = open(&small_fits(&[], &[1, 2]), true);
+    assert!(b > a, "handles are not reused");
+    let img = fixi_doc_read_image(b, 0, std::ptr::null(), 0, std::ptr::null_mut());
+    assert_eq!(fixi_img_free(img), 0);
+    assert_eq!(fixi_img_free(img), ERR_INVALID_HANDLE);
+    assert!(fixi_img_data_ptr(img).is_null());
+    assert_eq!(fixi_img_data_len(img), 0);
+    assert_eq!(fixi_doc_close(b), 0);
+    assert_eq!(fixi_buf_free(0), ERR_INVALID_HANDLE);
+    assert_eq!(fixi_doc_close(-5), ERR_INVALID_HANDLE);
+}
+
+#[test]
+fn errors_come_back_in_a_buffer() {
+    let (doc, err) = open(b"not a fits file at all", true);
+    assert_eq!(doc, ERR_FIXI);
+    let error = take_buf(err as i32);
+    assert_eq!(error["code"], "truncated");
+
+    let (doc, _) = open(&small_fits(&["BLANK   = 'abc'"], &[1, 2]), true);
+    let mut err = 0u32;
+    assert_eq!(
+        fixi_doc_read_image(doc, 0, std::ptr::null(), 0, &mut err),
+        ERR_FIXI
+    );
+    let error = take_buf(err as i32);
+    assert_eq!(error["code"], "invalid_keyword");
+    assert!(error["message"].as_str().unwrap().contains("BLANK"));
+
+    assert_eq!(
+        fixi_doc_read_image(doc, 9, std::ptr::null(), 0, &mut err),
+        ERR_FIXI
+    );
+    assert_eq!(take_buf(err as i32)["code"], "index_out_of_range");
+
+    let opts = b"[1]";
+    assert_eq!(
+        fixi_doc_read_image(doc, 0, opts.as_ptr(), opts.len(), &mut err),
+        ERR_INVALID_ARGUMENT
+    );
+    take_buf(err as i32);
+    let opts = b"{}";
+    let img = fixi_doc_read_image(doc, 0, opts.as_ptr(), opts.len(), std::ptr::null_mut());
+    assert_eq!(img, ERR_FIXI, "strict: BLANK = 'abc' is an error");
+    assert_eq!(fixi_doc_close(doc), 0);
+
+    let (doc, _) = open(&small_fits(&["BLANK   = 'abc'"], &[1, 2]), false);
+    let img = fixi_doc_read_image(doc, 0, std::ptr::null(), 0, std::ptr::null_mut());
+    let meta = take_buf(fixi_img_meta(img));
+    assert_eq!(meta["warnings"][0]["code"], "invalid_blank");
+    assert_eq!(meta["warnings"][0]["hdu"], 0);
+    fixi_img_free(img);
+    fixi_doc_close(doc);
+}
+
+#[test]
+fn analysis_runs_on_image_data_in_place() {
+    let (w, h) = (64usize, 64usize);
+    let mut values = vec![100i16; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = (x as f64 - 32.3, y as f64 - 30.6);
+            values[y * w + x] += (3000.0 * (-(dx * dx + dy * dy) / 8.0).exp()) as i16;
+        }
+    }
+    let mut fits = small_fits(&[], &[]);
+    fits.truncate(2880);
+    let header = String::from_utf8(fits[..2880].to_vec()).unwrap();
+    let header = header
+        .replacen(
+            "NAXIS1  =                    0",
+            &format!("NAXIS1  = {:>20}", w),
+            1,
+        )
+        .replacen(
+            "NAXIS2  =                    1",
+            &format!("NAXIS2  = {:>20}", h),
+            1,
+        );
+    let mut fits = header.into_bytes();
+    for v in &values {
+        fits.extend(v.to_be_bytes());
+    }
+    fits.resize(fits.len() + (2880 - fits.len() % 2880) % 2880, 0);
+
+    let (doc, _) = open(&fits, true);
+    let img = fixi_doc_read_image(doc, 0, std::ptr::null(), 0, std::ptr::null_mut());
+    let (ptr, len) = (fixi_img_data_ptr(img), fixi_img_data_len(img));
+
+    let z = take_buf(fixi_zscale(
+        ptr,
+        len,
+        w,
+        h,
+        0.25,
+        600,
+        120,
+        std::ptr::null_mut(),
+    ));
+    assert_eq!(z["algorithm"], "fixi-zscale-wasm-v1");
+    assert!(z["z1"].as_f64().unwrap() >= 100.0);
+
+    let m = take_buf(fixi_star_metrics(
+        ptr,
+        len,
+        w,
+        h,
+        5.0,
+        3,
+        0,
+        8.0,
+        0,
+        std::ptr::null_mut(),
+    ));
+    assert_eq!(m["count"], 1);
+    assert_eq!(m["rejectedNaN"], 0);
+    assert_eq!(m["warnings"], json!([]));
+    assert_eq!(m["algorithm"], "fixi-photometry-v2");
+
+    let mut err = 0u32;
+    assert_eq!(
+        fixi_zscale(std::ptr::null(), 0, 1, 1, 0.25, 600, 120, &mut err),
+        ERR_INVALID_ARGUMENT
+    );
+    take_buf(err as i32);
+    fixi_img_free(img);
+    fixi_doc_close(doc);
+}
+
+#[test]
+fn star_metrics_json_never_has_bare_nan() {
+    let nan = vec![f32::NAN; 32 * 32];
+    let m = take_buf(fixi_star_metrics(
+        nan.as_ptr(),
+        nan.len(),
+        32,
+        32,
+        5.0,
+        3,
+        0,
+        0.0,
+        0,
+        std::ptr::null_mut(),
+    ));
+    assert_eq!(m["count"], 0);
+    assert_eq!(m["background"], Json::Null);
+    assert_eq!(m["hfr"]["median"], Json::Null);
+    assert_eq!(m["warnings"][0]["code"], "too_few_finite_pixels");
+}

@@ -42,6 +42,10 @@ namespace FixiRuntime {
       return FixiWasmRuntime.init(options).then(() => Fixi);
     };
 
+    // Internal: the WASM runtime (documents, handles, counters). Not part of
+    // the public API; used by the test suite.
+    Fixi._wasm = FixiWasmRuntime;
+
     Fixi.ready = function ready(): boolean {
       return FixiWasmRuntime.isReady();
     };

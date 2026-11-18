@@ -1,0 +1,41 @@
+//! Pure Rust reader for FITS and XISF images, with zscale and star metrics.
+//!
+//! [`Document`] parses a file once and decodes images on demand. There is no
+//! global state, no JSON and only safe Rust here; the WASM binding (`fixi-wasm`)
+//! owns all of that.
+//!
+//! Features: `xisf` (default), `analysis` (default), `serde`.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+#[cfg(feature = "analysis")]
+pub mod analysis;
+#[cfg(feature = "xisf")]
+mod compression;
+mod document;
+mod error;
+mod fits;
+mod hdu;
+mod header;
+mod image;
+#[cfg(feature = "xisf")]
+mod xisf;
+
+#[cfg(feature = "analysis")]
+pub use analysis::{star_metrics, zscale, StarMetrics, StarMetricsOptions, ZscaleOptions, ZscaleResult};
+pub use document::{is_xisf, Compliance, Document, Format, ParseOptions};
+pub use error::{Error, Warning};
+pub use hdu::{Hdu, HduKind};
+pub use header::{Header, Value};
+pub use image::{Image, ReadOptions};
+
+/// Version of this crate.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub(crate) const FITS_BLOCK_SIZE: usize = 2880;
+pub(crate) const FITS_CARD_SIZE: usize = 80;
+pub(crate) const VALID_BITPIX: [i32; 6] = [8, 16, 32, 64, -32, -64];
+
+#[cfg(test)]
+mod robustness;

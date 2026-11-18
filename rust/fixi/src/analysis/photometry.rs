@@ -45,19 +45,24 @@
 
 use std::cmp::Ordering;
 
-use crate::{warnings_to_json, Warning};
+use crate::error::{Error, Warning};
 
 const FWHM_SIGMA: f64 = 2.354_820_045_030_949_4; // 2 * sqrt(2 * ln(2))
 const MAD_TO_SIGMA: f64 = 1.482_602_218_505_602; // 1 / Phi^-1(0.75)
 
-/// Inputs accepted via the WASM bridge / direct Rust callers.
+/// Options for [`star_metrics`].
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct StarMetricsOptions {
-    pub(crate) sigma_threshold: f64,
-    pub(crate) min_size: usize,
-    pub(crate) max_size: usize,
-    pub(crate) max_radius: f64,
-    pub(crate) max_stars_returned: usize,
+pub struct StarMetricsOptions {
+    /// Detection threshold, in noise sigma above the local level.
+    pub sigma_threshold: f64,
+    /// Components with fewer pixels are rejected (hot pixels).
+    pub min_size: usize,
+    /// Components with more pixels are rejected (saturated / extended).
+    pub max_size: usize,
+    /// Aperture radius (px) for centroid, HFR and moments.
+    pub max_radius: f64,
+    /// Cap on the per-star list a caller reports; all stars are measured.
+    pub max_stars_returned: usize,
 }
 
 impl Default for StarMetricsOptions {
@@ -72,32 +77,62 @@ impl Default for StarMetricsOptions {
     }
 }
 
+/// One measured star.
 #[derive(Debug, Clone)]
-pub(crate) struct Star {
-    pub(crate) x: f64,
-    pub(crate) y: f64,
-    pub(crate) peak: f64,
-    pub(crate) flux: f64,
-    pub(crate) sigma_x: f64,
-    pub(crate) sigma_y: f64,
-    pub(crate) fwhm: f64,
-    pub(crate) hfr: f64,
-    pub(crate) eccentricity: f64,
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Star {
+    /// Centroid, x (px, 0-based).
+    pub x: f64,
+    /// Centroid, y (px, 0-based).
+    pub y: f64,
+    /// Peak value, image units.
+    pub peak: f64,
+    /// Background-subtracted flux in the aperture.
+    pub flux: f64,
+    /// Second-moment sigma along x (px).
+    pub sigma_x: f64,
+    /// Second-moment sigma along y (px).
+    pub sigma_y: f64,
+    /// Full width at half maximum (px).
+    pub fwhm: f64,
+    /// Half-flux radius (px).
+    pub hfr: f64,
+    /// Eccentricity of the second-moment ellipse.
+    pub eccentricity: f64,
 }
 
+/// Result of [`star_metrics`].
 #[derive(Debug, Clone)]
-pub(crate) struct StarMetrics {
-    pub(crate) background: f64,
-    pub(crate) noise: f64,
-    pub(crate) threshold: f64,
-    pub(crate) stars: Vec<Star>,
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct StarMetrics {
+    /// Median background level (NaN when nothing was measured).
+    pub background: f64,
+    /// Robust noise sigma of the background-subtracted image.
+    pub noise: f64,
+    /// Detection threshold in image units.
+    pub threshold: f64,
+    /// Measured stars, brightest peak first.
+    pub stars: Vec<Star>,
     /// Candidates dropped because a NaN pixel fell inside their aperture.
-    pub(crate) rejected_nan: usize,
-    pub(crate) warnings: Vec<Warning>,
+    pub rejected_nan: usize,
+    /// Non-fatal anomalies.
+    pub warnings: Vec<Warning>,
 }
 
 /// Below this many finite pixels there is nothing to measure.
 const MIN_FINITE_PIXELS: usize = 16;
+
+/// Detects stars and measures HFR / FWHM on a `width` x `height` image
+/// (row-major, x fastest). NaN pixels are ignored; a star with a NaN pixel in
+/// its aperture is rejected and counted in [`StarMetrics::rejected_nan`].
+pub fn star_metrics(
+    image: &[f32],
+    width: usize,
+    height: usize,
+    opts: &StarMetricsOptions,
+) -> Result<StarMetrics, Error> {
+    compute_star_metrics(image, width, height, *opts).map_err(Error::InvalidArgument)
+}
 
 pub(crate) fn compute_star_metrics(
     image: &[f32],
@@ -126,6 +161,7 @@ pub(crate) fn compute_star_metrics(
             rejected_nan: 0,
             warnings: vec![Warning::new(
                 "too_few_finite_pixels",
+                None,
                 format!(
                     "photometry: only {} finite pixels out of {}, need at least {}",
                     finite_pixels,
@@ -138,7 +174,11 @@ pub(crate) fn compute_star_metrics(
 
     // 1. Local background, subtracted. NaNs stay NaN.
     let bg_map = background_map(image, width, height);
-    let residual: Vec<f32> = image.iter().zip(bg_map.iter()).map(|(v, b)| v - b).collect();
+    let residual: Vec<f32> = image
+        .iter()
+        .zip(bg_map.iter())
+        .map(|(v, b)| v - b)
+        .collect();
     let background = median_finite(&bg_map).unwrap_or(0.0);
     let noise = robust_sigma(&residual);
 
@@ -153,7 +193,11 @@ pub(crate) fn compute_star_metrics(
         .zip(med.iter())
         .map(|(&r, &m)| {
             let excess = (r - m) as f64;
-            if r.is_finite() && m.is_finite() && excess > HOT_PIXEL_SIGMA * noise && m < HOT_PIXEL_RATIO * r {
+            if r.is_finite()
+                && m.is_finite()
+                && excess > HOT_PIXEL_SIGMA * noise
+                && m < HOT_PIXEL_RATIO * r
+            {
                 m
             } else {
                 r
@@ -168,14 +212,22 @@ pub(crate) fn compute_star_metrics(
     // Bright sources are masked first: in a crowded cell they cover more
     // than the 2.3% of pixels the noise quantile reads, and would inflate it.
     let source_mask = bright_source_mask(&detect, width, height, noise_floor);
-    let (level_map, noise_map) =
-        upper_noise_map(&detect, Some(&source_mask), width, height, 0.977_249_868, 2.0);
+    let (level_map, noise_map) = upper_noise_map(
+        &detect,
+        Some(&source_mask),
+        width,
+        height,
+        0.977_249_868,
+        2.0,
+    );
     let significance: Vec<f32> = detect
         .iter()
         .zip(level_map.iter().zip(noise_map.iter()))
         .map(|(&d, (&l, &n))| (d - l) / n.max(noise_floor))
         .collect();
-    let detection_noise = median_finite(&noise_map).unwrap_or(0.0).max(noise_floor as f64);
+    let detection_noise = median_finite(&noise_map)
+        .unwrap_or(0.0)
+        .max(noise_floor as f64);
     let threshold = background + opts.sigma_threshold * detection_noise;
 
     // 4. Connected components above the threshold, measured on the cleaned
@@ -194,16 +246,17 @@ pub(crate) fn compute_star_metrics(
         if !(component.peak > 0.0) {
             continue;
         }
-        let measured = match measure_component(&component, &clean, width, height, 0.0, opts.max_radius) {
-            Measurement::Star(star) => Some(star),
-            Measurement::NanInAperture => {
-                // Never interpolate over undefined pixels: the HFR and
-                // moments of a star with a hole in it are not its own.
-                rejected_nan += 1;
-                None
-            }
-            Measurement::Rejected => None,
-        };
+        let measured =
+            match measure_component(&component, &clean, width, height, 0.0, opts.max_radius) {
+                Measurement::Star(star) => Some(star),
+                Measurement::NanInAperture => {
+                    // Never interpolate over undefined pixels: the HFR and
+                    // moments of a star with a hole in it are not its own.
+                    rejected_nan += 1;
+                    None
+                }
+                Measurement::Rejected => None,
+            };
         if let Some(mut star) = measured {
             // A PSF narrower than this is a cosmic ray or a hot-pixel cluster
             // that survived the median, not a star.
@@ -247,7 +300,14 @@ enum Measurement {
 }
 
 /// Whether any pixel within `radius` of (cx, cy) is not finite.
-fn has_non_finite_within(image: &[f32], width: usize, height: usize, cx: f64, cy: f64, radius: f64) -> bool {
+fn has_non_finite_within(
+    image: &[f32],
+    width: usize,
+    height: usize,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+) -> bool {
     let xs = (cx - radius).floor().max(0.0) as usize;
     let ys = (cy - radius).floor().max(0.0) as usize;
     let xe = ((cx + radius).ceil().max(0.0) as usize).min(width - 1);
@@ -316,7 +376,11 @@ fn expand_mesh(mesh: &[f64], xe: &[usize], ye: &[usize], width: usize, height: u
             } else {
                 buf.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
                 let n = buf.len();
-                if n % 2 == 1 { buf[n / 2] } else { 0.5 * (buf[n / 2 - 1] + buf[n / 2]) }
+                if n % 2 == 1 {
+                    buf[n / 2]
+                } else {
+                    0.5 * (buf[n / 2 - 1] + buf[n / 2])
+                }
             };
         }
     }
@@ -337,7 +401,10 @@ fn expand_mesh(mesh: &[f64], xe: &[usize], ye: &[usize], width: usize, height: u
     }
 
     let centres = |edges: &[usize]| -> Vec<f64> {
-        edges.windows(2).map(|w| 0.5 * (w[0] + w[1]) as f64 - 0.5).collect()
+        edges
+            .windows(2)
+            .map(|w| 0.5 * (w[0] + w[1]) as f64 - 0.5)
+            .collect()
     };
     let cx = centres(xe);
     let cy = centres(ye);
@@ -368,7 +435,11 @@ fn expand_mesh(mesh: &[f64], xe: &[usize], ye: &[usize], width: usize, height: u
             let d = smooth[j1 * nx + i1];
             let top = if a == b { a } else { a + (b - a) * tx };
             let bot = if c == d { c } else { c + (d - c) * tx };
-            out[y * width + x] = (if top == bot { top } else { top + (bot - top) * ty }) as f32;
+            out[y * width + x] = (if top == bot {
+                top
+            } else {
+                top + (bot - top) * ty
+            }) as f32;
         }
     }
     out
@@ -405,7 +476,10 @@ fn clipped_median(values: &mut Vec<f32>) -> f64 {
     for _ in 0..3 {
         values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
         let m = values[values.len() / 2] as f64;
-        let mut dev: Vec<f32> = values.iter().map(|v| ((*v as f64) - m).abs() as f32).collect();
+        let mut dev: Vec<f32> = values
+            .iter()
+            .map(|v| ((*v as f64) - m).abs() as f32)
+            .collect();
         dev.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
         let s = dev[dev.len() / 2] as f64 * MAD_TO_SIGMA;
         if s <= 0.0 {
@@ -510,7 +584,9 @@ fn bright_source_mask(detect: &[f32], width: usize, height: usize, floor: f32) -
         let (xs, xe) = (x0.saturating_sub(grow), (x1 + grow).min(width - 1));
         let (ys, ye) = (y0.saturating_sub(grow), (y1 + grow).min(height - 1));
         for y in ys..=ye {
-            mask[y * width + xs..=y * width + xe].iter_mut().for_each(|m| *m = true);
+            mask[y * width + xs..=y * width + xe]
+                .iter_mut()
+                .for_each(|m| *m = true);
         }
     }
     mask
@@ -541,7 +617,11 @@ fn median3x3(image: &[f32], width: usize, height: usize) -> Vec<f32> {
             }
             let s = &mut buf[..n];
             s.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-            out[y * width + x] = if n % 2 == 1 { s[n / 2] } else { 0.5 * (s[n / 2 - 1] + s[n / 2]) };
+            out[y * width + x] = if n % 2 == 1 {
+                s[n / 2]
+            } else {
+                0.5 * (s[n / 2 - 1] + s[n / 2])
+            };
         }
     }
     out
@@ -551,7 +631,9 @@ fn median3x3(image: &[f32], width: usize, height: usize) -> Vec<f32> {
 /// renormalised at the edges.
 fn gaussian_smooth(image: &[f32], width: usize, height: usize, sigma: f64) -> Vec<f32> {
     let r = (3.0 * sigma).ceil() as isize;
-    let kernel: Vec<f64> = (-r..=r).map(|k| (-0.5 * (k * k) as f64 / (sigma * sigma)).exp()).collect();
+    let kernel: Vec<f64> = (-r..=r)
+        .map(|k| (-0.5 * (k * k) as f64 / (sigma * sigma)).exp())
+        .collect();
     let pass = |src: &[f32], horizontal: bool| -> Vec<f32> {
         let mut dst = vec![f32::NAN; width * height];
         for y in 0..height {
@@ -559,7 +641,11 @@ fn gaussian_smooth(image: &[f32], width: usize, height: usize, sigma: f64) -> Ve
                 let (mut s, mut w) = (0.0f64, 0.0f64);
                 for (ki, kv) in kernel.iter().enumerate() {
                     let o = ki as isize - r;
-                    let (xx, yy) = if horizontal { (x as isize + o, y as isize) } else { (x as isize, y as isize + o) };
+                    let (xx, yy) = if horizontal {
+                        (x as isize + o, y as isize)
+                    } else {
+                        (x as isize, y as isize + o)
+                    };
                     if xx < 0 || yy < 0 || xx >= width as isize || yy >= height as isize {
                         continue;
                     }
@@ -586,7 +672,8 @@ fn median_finite(values: &[f32]) -> Option<f64> {
         return None;
     }
     let mid = v.len() / 2;
-    let (_, m, _) = v.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    let (_, m, _) =
+        v.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
     Some(*m as f64)
 }
 
@@ -786,7 +873,14 @@ fn measure_component(
     let ys = (peak_y - r_box).max(0) as usize;
     let ye = (peak_y + r_box).min(height as i64 - 1) as usize;
 
-    if has_non_finite_within(image, width, height, peak_x as f64, peak_y as f64, max_radius) {
+    if has_non_finite_within(
+        image,
+        width,
+        height,
+        peak_x as f64,
+        peak_y as f64,
+        max_radius,
+    ) {
         return Measurement::NanInAperture;
     }
 
@@ -1032,68 +1126,48 @@ fn compute_hfr(
     max_radius
 }
 
-pub(crate) fn metrics_to_json(metrics: &StarMetrics, max_returned: usize) -> String {
-    let count = metrics.stars.len();
-    let hfrs: Vec<f64> = metrics.stars.iter().map(|s| s.hfr).collect();
-    let fwhms: Vec<f64> = metrics.stars.iter().map(|s| s.fwhm).collect();
-    let eccs: Vec<f64> = metrics.stars.iter().map(|s| s.eccentricity).collect();
-
-    let (hfr_med, hfr_mean, hfr_std) = stats(&hfrs);
-    let (fwhm_med, fwhm_mean, fwhm_std) = stats(&fwhms);
-    let (ecc_med, ecc_mean, _) = stats(&eccs);
-
-    let limit = count.min(max_returned);
-    let mut out = String::from("{");
-    out.push_str(&format!("\"count\":{},", count));
-    out.push_str(&format!("\"background\":{},", finite(metrics.background)));
-    out.push_str(&format!("\"noise\":{},", finite(metrics.noise)));
-    out.push_str(&format!("\"threshold\":{},", finite(metrics.threshold)));
-    out.push_str(&format!(
-        "\"hfr\":{{\"median\":{},\"mean\":{},\"stddev\":{}}},",
-        finite(hfr_med),
-        finite(hfr_mean),
-        finite(hfr_std)
-    ));
-    out.push_str(&format!(
-        "\"fwhm\":{{\"median\":{},\"mean\":{},\"stddev\":{}}},",
-        finite(fwhm_med),
-        finite(fwhm_mean),
-        finite(fwhm_std)
-    ));
-    out.push_str(&format!(
-        "\"eccentricity\":{{\"median\":{},\"mean\":{}}},",
-        finite(ecc_med),
-        finite(ecc_mean)
-    ));
-    out.push_str(&format!("\"rejectedNaN\":{},", metrics.rejected_nan));
-    out.push_str(&format!("\"warnings\":{},", warnings_to_json(&metrics.warnings)));
-    out.push_str(&format!("\"returned\":{},", limit));
-    out.push_str("\"stars\":[");
-    for (i, star) in metrics.stars.iter().take(limit).enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push('{');
-        out.push_str(&format!("\"x\":{},", finite(star.x)));
-        out.push_str(&format!("\"y\":{},", finite(star.y)));
-        out.push_str(&format!("\"peak\":{},", finite(star.peak)));
-        out.push_str(&format!("\"flux\":{},", finite(star.flux)));
-        out.push_str(&format!("\"hfr\":{},", finite(star.hfr)));
-        out.push_str(&format!("\"fwhm\":{},", finite(star.fwhm)));
-        out.push_str(&format!("\"sigmaX\":{},", finite(star.sigma_x)));
-        out.push_str(&format!("\"sigmaY\":{},", finite(star.sigma_y)));
-        out.push_str(&format!("\"eccentricity\":{}", finite(star.eccentricity)));
-        out.push('}');
-    }
-    out.push_str("],\"algorithm\":\"fixi-photometry-v2\"}");
-    out
+/// Median, mean and standard deviation of a per-star quantity (NaN when
+/// there is no star).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Stats {
+    /// Median (upper median for an even count).
+    pub median: f64,
+    /// Mean.
+    pub mean: f64,
+    /// Population standard deviation.
+    pub stddev: f64,
 }
 
-fn finite(v: f64) -> String {
-    if v.is_finite() {
-        format!("{}", v)
-    } else {
-        "null".to_string()
+/// Aggregates over all measured stars.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct MetricsSummary {
+    /// Half-flux radius.
+    pub hfr: Stats,
+    /// Full width at half maximum.
+    pub fwhm: Stats,
+    /// Eccentricity.
+    pub eccentricity: Stats,
+}
+
+impl StarMetrics {
+    /// Median / mean / stddev of HFR, FWHM and eccentricity.
+    pub fn summary(&self) -> MetricsSummary {
+        let of = |f: fn(&Star) -> f64| {
+            let values: Vec<f64> = self.stars.iter().map(f).collect();
+            let (median, mean, stddev) = stats(&values);
+            Stats {
+                median,
+                mean,
+                stddev,
+            }
+        };
+        MetricsSummary {
+            hfr: of(|s| s.hfr),
+            fwhm: of(|s| s.fwhm),
+            eccentricity: of(|s| s.eccentricity),
+        }
     }
 }
 
@@ -1273,11 +1347,8 @@ mod tests {
 
         // Both with and without noise: (2) must hold even on a clean frame.
         for (label, noise) in [("noiseless", 0.0f64), ("noisy", 5.93)] {
-            let (image, width, height) = noisy_star_field_with_noise(
-                sigma_truth,
-                noise,
-                0x5DEE_CE66_D0F1_1EE5,
-            );
+            let (image, width, height) =
+                noisy_star_field_with_noise(sigma_truth, noise, 0x5DEE_CE66_D0F1_1EE5);
             for max_radius in [8.0f64, 12.0, 20.0] {
                 let opts = StarMetricsOptions {
                     sigma_threshold: 5.0,
@@ -1287,7 +1358,10 @@ mod tests {
                     max_stars_returned: 5000,
                 };
                 let metrics = compute_star_metrics(&image, width, height, opts).expect("metrics");
-                assert!(metrics.stars.len() > 30, "{label}: sparse field at R={max_radius}");
+                assert!(
+                    metrics.stars.len() > 30,
+                    "{label}: sparse field at R={max_radius}"
+                );
                 let hfr = median_of(metrics.stars.iter().map(|s| s.hfr).collect());
                 assert!(
                     (hfr - expected_hfr).abs() / expected_hfr < 0.05,
@@ -1314,7 +1388,14 @@ mod tests {
                 let phase = k as f64 / 16.0; // 0 .. 0.5 px, centre to corner
                 let (width, height) = (64usize, 64usize);
                 let mut image = vec![100.0f32; width * height];
-                add_gaussian(&mut image, width, 32.0 + phase, 32.0 + phase, sigma_truth, 5000.0);
+                add_gaussian(
+                    &mut image,
+                    width,
+                    32.0 + phase,
+                    32.0 + phase,
+                    sigma_truth,
+                    5000.0,
+                );
                 let opts = StarMetricsOptions {
                     sigma_threshold: 5.0,
                     min_size: 3,
@@ -1346,7 +1427,8 @@ mod tests {
     fn fwhm_tracks_psf_width_under_realistic_noise() {
         for (i, sigma_truth) in [1.0f64, 1.767, 2.5, 4.0].into_iter().enumerate() {
             let expected_fwhm = FWHM_SIGMA * sigma_truth;
-            let (image, width, height) = noisy_star_field(sigma_truth, 0x9E37_79B9_7F4A_7C15 + i as u64);
+            let (image, width, height) =
+                noisy_star_field(sigma_truth, 0x9E37_79B9_7F4A_7C15 + i as u64);
             let opts = StarMetricsOptions {
                 max_radius: 12.0,
                 max_stars_returned: 5000,
@@ -1423,7 +1505,8 @@ mod tests {
         let mut image = vec![0.0f32; width * height];
         for y in 0..height {
             for x in 0..width {
-                let gradient = 1000.0 + 400.0 * (x as f64 / width as f64) + 150.0 * (y as f64 / height as f64);
+                let gradient =
+                    1000.0 + 400.0 * (x as f64 / width as f64) + 150.0 * (y as f64 / height as f64);
                 let mut v = gradient + 20.0 * rng.normal();
                 if rng.uniform() < 0.12 {
                     // Exponential excess, mean 200 ADU: dark current tail.
@@ -1440,14 +1523,22 @@ mod tests {
             while x < width - step / 2 {
                 let flux = 4.0e4 * (10.0f64).powf(rng.uniform());
                 let peak = flux / (2.0 * PI * sigma_truth * sigma_truth);
-                add_gaussian(&mut image, width, x as f64 + rng.uniform(), y as f64 + rng.uniform(), sigma_truth, peak);
+                add_gaussian(
+                    &mut image,
+                    width,
+                    x as f64 + rng.uniform(),
+                    y as f64 + rng.uniform(),
+                    sigma_truth,
+                    peak,
+                );
                 injected += 1;
                 x += step;
             }
             y += step;
         }
 
-        let metrics = compute_star_metrics(&image, width, height, StarMetricsOptions::default()).expect("metrics");
+        let metrics = compute_star_metrics(&image, width, height, StarMetricsOptions::default())
+            .expect("metrics");
         let n = metrics.stars.len();
         assert!(
             n >= injected * 9 / 10 && n <= injected + injected / 10,
@@ -1483,18 +1574,17 @@ mod tests {
     }
 
     #[test]
-    fn json_output_shape() {
+    fn summary_aggregates_stars() {
         let width = 64usize;
         let height = 64usize;
         let mut image = vec![100.0f32; width * height];
         add_gaussian(&mut image, width, 32.0, 32.0, 2.0, 4000.0);
-        let metrics = compute_star_metrics(&image, width, height, StarMetricsOptions::default())
-            .expect("metrics");
-        let json = metrics_to_json(&metrics, 100);
-        assert!(json.contains("\"count\":1"));
-        assert!(json.contains("\"hfr\""));
-        assert!(json.contains("\"fwhm\""));
-        assert!(json.contains("\"algorithm\":\"fixi-photometry-v2\""));
+        let metrics =
+            star_metrics(&image, width, height, &StarMetricsOptions::default()).expect("metrics");
+        assert_eq!(metrics.stars.len(), 1);
+        let summary = metrics.summary();
+        assert_eq!(summary.hfr.median, metrics.stars[0].hfr);
+        assert_eq!(summary.fwhm.stddev, 0.0);
     }
 }
 
@@ -1536,7 +1626,11 @@ mod nan_tests {
     }
 
     fn sorted_by_position(mut stars: Vec<Star>) -> Vec<Star> {
-        stars.sort_by(|a, b| (a.y, a.x).partial_cmp(&(b.y, b.x)).unwrap_or(Ordering::Equal));
+        stars.sort_by(|a, b| {
+            (a.y, a.x)
+                .partial_cmp(&(b.y, b.x))
+                .unwrap_or(Ordering::Equal)
+        });
         stars
     }
 
@@ -1560,8 +1654,20 @@ mod nan_tests {
         let b = sorted_by_position(metrics.stars);
         assert_eq!(a.len(), b.len());
         for (s, t) in a.iter().zip(b.iter()) {
-            for (u, v) in [(s.x, t.x), (s.y, t.y), (s.flux, t.flux), (s.hfr, t.hfr), (s.fwhm, t.fwhm), (s.peak, t.peak)] {
-                assert!((u - v).abs() <= 1e-6, "star at ({:.2}, {:.2}): {u} vs {v}", s.x, s.y);
+            for (u, v) in [
+                (s.x, t.x),
+                (s.y, t.y),
+                (s.flux, t.flux),
+                (s.hfr, t.hfr),
+                (s.fwhm, t.fwhm),
+                (s.peak, t.peak),
+            ] {
+                assert!(
+                    (u - v).abs() <= 1e-6,
+                    "star at ({:.2}, {:.2}): {u} vs {v}",
+                    s.x,
+                    s.y
+                );
             }
         }
     }
@@ -1577,7 +1683,10 @@ mod nan_tests {
 
         assert_eq!(metrics.rejected_nan, 1);
         assert_eq!(metrics.stars.len(), 19);
-        assert!(metrics.stars.iter().all(|s| (s.x - cx).abs() > 5.0 || (s.y - cy).abs() > 5.0));
+        assert!(metrics
+            .stars
+            .iter()
+            .all(|s| (s.x - cx).abs() > 5.0 || (s.y - cy).abs() > 5.0));
 
         let others: Vec<Star> = reference
             .stars
@@ -1590,22 +1699,17 @@ mod nan_tests {
             assert!((s.x - t.x).abs() <= 1e-6 && (s.y - t.y).abs() <= 1e-6);
             assert!((s.hfr - t.hfr).abs() <= 1e-6 && (s.fwhm - t.fwhm).abs() <= 1e-6);
         }
-
-        let json = metrics_to_json(&metrics, 100);
-        assert!(json.contains("\"rejectedNaN\":1"), "{json}");
     }
 
     #[test]
     fn all_nan_image_returns_empty_result_with_a_warning() {
         let image = vec![f32::NAN; 64 * 64];
-        let metrics = compute_star_metrics(&image, 64, 64, StarMetricsOptions::default()).expect("no error");
+        let metrics =
+            compute_star_metrics(&image, 64, 64, StarMetricsOptions::default()).expect("no error");
         assert!(metrics.stars.is_empty());
         assert_eq!(metrics.warnings.len(), 1);
         assert_eq!(metrics.warnings[0].code, "too_few_finite_pixels");
-        let json = metrics_to_json(&metrics, 100);
-        assert!(json.contains("\"count\":0"));
-        assert!(json.contains("\"background\":null"));
-        assert!(json.contains("\"code\":\"too_few_finite_pixels\""));
-        assert!(!json.contains(":NaN") && !json.contains(":inf"), "{json}");
+        assert!(metrics.background.is_nan());
+        assert!(metrics.summary().hfr.median.is_nan());
     }
 }

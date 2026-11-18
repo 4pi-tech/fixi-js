@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["fixi", "fixi-wasm", "fixi-crosscheck"]
+# fixi-crosscheck links cfitsio (C): native only, never part of the default
+# build. Run it with `cargo test -p fixi-crosscheck`.
+default-members = ["fixi", "fixi-wasm"]
+
+[workspace.package]
+edition = "2021"
+publish = false
+
+[profile.release]
+opt-level = 3

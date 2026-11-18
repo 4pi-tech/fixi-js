@@ -4,7 +4,12 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 
 use crate::compression;
-use crate::{json_f64, DecodedImage, HeaderValue, API_VERSION, VALID_BITPIX};
+use crate::document::Format;
+use crate::error::Error;
+use crate::hdu::{Hdu, HduKind};
+use crate::header::{Header, Value as HeaderValue};
+use crate::image::{Image, PixelStats};
+use crate::VALID_BITPIX;
 
 pub(crate) const XISF_SIGNATURE: &[u8; 8] = b"XISF0100";
 pub(crate) const XISF_HEADER_PREAMBLE: usize = 16;
@@ -369,7 +374,7 @@ fn decode_inline_text(encoding: &str, text: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-fn verify_checksum(checksum: &XisfChecksum, data: &[u8]) -> Result<(), String> {
+fn verify_checksum(image_index: usize, checksum: &XisfChecksum, data: &[u8]) -> Result<(), Error> {
     use sha1::{Digest as Sha1Digest, Sha1};
     use sha2::{Digest as Sha2Digest, Sha256, Sha512};
     use sha3::{Digest as Sha3Digest, Sha3_256, Sha3_512};
@@ -401,20 +406,18 @@ fn verify_checksum(checksum: &XisfChecksum, data: &[u8]) -> Result<(), String> {
             h.finalize().to_vec()
         }
         other => {
-            return Err(format!(
-                "XISF checksum algorithm '{}' is not supported",
-                other
-            ));
+            return Err(Error::Unsupported {
+                hdu: None,
+                what: format!("XISF checksum algorithm '{}' (image {})", other, image_index),
+            });
         }
     };
 
     if computed != checksum.digest {
-        return Err(format!(
-            "XISF checksum mismatch ({}: expected {} bytes, computed {} bytes do not match)",
-            checksum.algorithm,
-            checksum.digest.len(),
-            computed.len()
-        ));
+        return Err(Error::Checksum {
+            image: image_index,
+            algorithm: checksum.algorithm.clone(),
+        });
     }
     Ok(())
 }
@@ -654,48 +657,48 @@ pub(crate) fn decode_image(
     bytes: &[u8],
     parsed: &ParsedXisf,
     logical_index: usize,
-) -> Result<DecodedImage, String> {
+) -> Result<Image, Error> {
     let (image_index, channel_index) = parsed
         .resolve_logical_index(logical_index)
-        .ok_or_else(|| format!("XISF image index out of range: {}", logical_index))?;
+        .ok_or_else(|| Error::Xisf(format!("image index out of range: {}", logical_index)))?;
     let image = &parsed.images[image_index];
 
     if image.geometry.len() < 2 {
-        return Err(format!(
+        return Err(xisf_error(format!(
             "XISF image {} has unsupported geometry (need >= 2 dims, got {})",
             image_index,
             image.geometry.len()
-        ));
+        )));
     }
     let from_inline = matches!(image.location_method.as_str(), "inline" | "embedded")
         && image.inline_payload.is_some();
     if image.location_method != "attachment" && !from_inline {
-        return Err(format!(
+        return Err(xisf_error(format!(
             "XISF location method '{}' is not supported (attachment, inline, embedded)",
             image.location_method
-        ));
+        )));
     }
 
-    let info = classify_sample_format(&image.sample_format)?;
+    let info = classify_sample_format(&image.sample_format).map_err(Error::Xisf)?;
     if !VALID_BITPIX.contains(&info.fits_bitpix) {
-        return Err(format!("derived BITPIX {} is not valid", info.fits_bitpix));
+        return Err(xisf_error(format!("derived BITPIX {} is not valid", info.fits_bitpix)));
     }
 
     let width = image.width();
     let height = image.height();
     let channels = image.channels();
     if channel_index >= channels {
-        return Err(format!(
+        return Err(xisf_error(format!(
             "XISF channel index {} out of range (image has {} channels)",
             channel_index, channels
-        ));
+        )));
     }
     let plane_pixels = width
         .checked_mul(height)
-        .ok_or_else(|| "XISF pixel count overflow".to_string())?;
+        .ok_or_else(|| Error::Xisf("pixel count overflow".to_string()))?;
     let total_pixels = plane_pixels
         .checked_mul(channels)
-        .ok_or_else(|| "XISF pixel count overflow".to_string())?;
+        .ok_or_else(|| Error::Xisf("pixel count overflow".to_string()))?;
 
     let raw: &[u8] = if from_inline {
         image.inline_payload.as_deref().unwrap_or(&[])
@@ -703,23 +706,23 @@ pub(crate) fn decode_image(
         let payload_end = image
             .location_offset
             .checked_add(image.location_size)
-            .ok_or_else(|| "XISF attachment range overflow".to_string())?;
+            .ok_or_else(|| Error::Xisf("attachment range overflow".to_string()))?;
         if payload_end > bytes.len() {
-            return Err(format!(
+            return Err(xisf_error(format!(
                 "XISF attachment exceeds file (need {}, have {})",
                 payload_end,
                 bytes.len()
-            ));
+            )));
         }
         &bytes[image.location_offset..payload_end]
     };
 
     if let Some(checksum) = &image.checksum {
-        verify_checksum(checksum, raw)?;
+        verify_checksum(image_index, checksum, raw)?;
     }
     let expected_uncompressed = total_pixels
         .checked_mul(info.bytes_per_sample)
-        .ok_or_else(|| "XISF uncompressed payload overflow".to_string())?;
+        .ok_or_else(|| Error::Xisf("uncompressed payload overflow".to_string()))?;
 
     let pixel_bytes_owned: Vec<u8>;
     let pixel_bytes: &[u8] = match image.compression_codec.as_deref() {
@@ -734,18 +737,18 @@ pub(crate) fn decode_image(
                 "zlib" => compression::decode_zlib(raw, target)?,
                 "lz4" | "lz4hc" => compression::decode_lz4(raw, target)?,
                 "zstd" => compression::decode_zstd(raw, target)?,
-                other => return Err(format!("unsupported XISF compression codec '{}'", other)),
+                other => return Err(xisf_error(format!("unsupported XISF compression codec '{}'", other))),
             };
             &pixel_bytes_owned[..]
         }
     };
 
     if pixel_bytes.len() < expected_uncompressed {
-        return Err(format!(
+        return Err(xisf_error(format!(
             "XISF pixel buffer too short: have {}, need {}",
             pixel_bytes.len(),
             expected_uncompressed
-        ));
+        )));
     }
 
     let little_endian = !image.byte_order.eq_ignore_ascii_case("big");
@@ -754,9 +757,7 @@ pub(crate) fn decode_image(
     let interleaved = matches!(storage.as_str(), "normal" | "interleaved" | "pixel");
 
     let mut image_data: Vec<f32> = Vec::with_capacity(plane_pixels);
-    let mut dmin = f64::INFINITY;
-    let mut dmax = f64::NEG_INFINITY;
-    let mut nan_count = 0usize;
+    let mut stats = PixelStats::new();
 
     for i in 0..plane_pixels {
         let byte_offset = if interleaved {
@@ -766,29 +767,10 @@ pub(crate) fn decode_image(
             (channel_index * plane_pixels + i) * bps
         };
         let chunk = &pixel_bytes[byte_offset..byte_offset + bps];
-        let value = decode_xisf_scalar(&info, chunk, little_endian)?;
-        let stored = value as f32;
-        if stored.is_nan() {
-            nan_count += 1;
-        } else if value.is_finite() {
-            if value < dmin {
-                dmin = value;
-            }
-            if value > dmax {
-                dmax = value;
-            }
-        }
-        image_data.push(stored);
+        let value = decode_xisf_scalar(&info, chunk, little_endian).map_err(Error::Xisf)?;
+        image_data.push(stats.record(value));
     }
-
-    if plane_pixels == 0 {
-        dmin = 0.0;
-        dmax = 0.0;
-    } else if dmin > dmax {
-        // No finite pixel at all.
-        dmin = f64::NAN;
-        dmax = f64::NAN;
-    }
+    let (min, max) = stats.bounds(plane_pixels);
 
     let extname = channel_label(&image.color_space, channels, channel_index);
 
@@ -828,47 +810,27 @@ pub(crate) fn decode_image(
     cards.insert(0, format!("{:<8}= {:>20}", "BITPIX", -32));
     cards.insert(0, format!("{:<8}= {:>20}", "SIMPLE", "T"));
 
-    let extname_json = match &extname {
-        Some(name) => format!("\"{}\"", escape_json(name)),
-        None => "null".to_string(),
-    };
-
-    let merged_props = merged_properties(parsed, image);
-
-    let mut meta_json = String::from("{");
-    meta_json.push_str(&format!("\"index\":{},", logical_index));
-    meta_json.push_str(&format!("\"extname\":{},", extname_json));
-    meta_json.push_str("\"bitpix\":-32,");
-    meta_json.push_str("\"naxis\":2,");
-    meta_json.push_str(&format!("\"axes\":[{},{}],", width, height));
     // XISF has no BLANK concept: a BLANK FITSKeyword describes an original
     // FITS file, not this sample encoding, so it is never applied here.
-    meta_json.push_str(&format!(
-        "\"dmin\":{},\"dmax\":{},",
-        json_f64(dmin),
-        json_f64(dmax)
-    ));
-    meta_json.push_str(&format!("\"blankCount\":0,\"nanCount\":{},", nan_count));
-    meta_json.push_str("\"warnings\":[],");
-    meta_json.push_str("\"header\":");
-    meta_json.push_str(&header_to_json(&header));
-    meta_json.push_str(",\"cards\":[");
-    for (i, card) in cards.iter().enumerate() {
-        if i > 0 {
-            meta_json.push(',');
-        }
-        meta_json.push('"');
-        meta_json.push_str(&escape_json(card));
-        meta_json.push('"');
-    }
-    meta_json.push_str("],\"properties\":");
-    meta_json.push_str(&header_to_json(&merged_props));
-    meta_json.push_str(",\"format\":\"xisf\"}");
-
-    Ok(DecodedImage {
-        meta_json,
-        image: image_data,
+    Ok(Image {
+        index: logical_index,
+        extname,
+        format: Format::Xisf,
+        naxis: 2,
+        shape: vec![width, height],
+        data: image_data,
+        min,
+        max,
+        blank_count: 0,
+        nan_count: stats.nan_count,
+        header: Header::new(header, cards),
+        properties: merged_properties(parsed, image),
+        warnings: Vec::new(),
     })
+}
+
+fn xisf_error(message: String) -> Error {
+    Error::Xisf(message.trim_start_matches("XISF ").to_string())
 }
 
 fn decode_xisf_scalar(info: &SampleFormatInfo, chunk: &[u8], little_endian: bool) -> Result<f64, String> {
@@ -917,49 +879,27 @@ fn decode_xisf_scalar(info: &SampleFormatInfo, chunk: &[u8], little_endian: bool
     })
 }
 
-pub(crate) fn summary_to_json(parsed: &ParsedXisf) -> String {
-    let mut out = String::from("{\"api_version\":\"");
-    out.push_str(&escape_json(API_VERSION));
-    out.push_str("\",\"format\":\"xisf\",\"hdus\":[");
-    let mut logical = 0usize;
-    let mut wrote_any = false;
+/// One logical HDU per channel of every image.
+pub(crate) fn logical_hdus(parsed: &ParsedXisf) -> Vec<Hdu> {
+    let mut out = Vec::new();
     for image in parsed.images.iter() {
-        let info = classify_sample_format(&image.sample_format).ok();
-        let bitpix = info.map(|i| i.fits_bitpix);
-        let width = image.width();
-        let height = image.height();
+        let bitpix = classify_sample_format(&image.sample_format).ok().map(|i| i.fits_bitpix);
         let channels = image.channels();
-
         for channel_index in 0..channels {
-            if wrote_any {
-                out.push(',');
-            }
-            wrote_any = true;
-
-            let extname = channel_label(&image.color_space, channels, channel_index);
-            let extname_json = match &extname {
-                Some(name) => format!("\"{}\"", escape_json(name)),
-                None => "null".to_string(),
-            };
-
-            out.push('{');
-            out.push_str(&format!("\"index\":{},", logical));
-            out.push_str("\"kind\":\"image\",");
-            match bitpix {
-                Some(v) => out.push_str(&format!("\"bitpix\":{},", v)),
-                None => out.push_str("\"bitpix\":null,"),
-            }
-            out.push_str("\"naxis\":2,");
-            out.push_str(&format!("\"axes\":[{},{}],", width, height));
-            out.push_str(&format!("\"extname\":{},", extname_json));
-            out.push_str(&format!("\"dataOffset\":{},", image.location_offset));
-            out.push_str(&format!("\"dataLength\":{},", image.location_size));
-            out.push_str(&format!("\"cardCount\":{}", image.cards.len()));
-            out.push('}');
-            logical += 1;
+            out.push(Hdu {
+                index: out.len(),
+                kind: HduKind::Image,
+                header: Header::new(image.fits_keywords.clone(), image.cards.clone()),
+                extname: channel_label(&image.color_space, channels, channel_index),
+                xtension: None,
+                bitpix,
+                naxis: Some(2),
+                shape: vec![image.width(), image.height()],
+                data_offset: image.location_offset,
+                data_len: image.location_size,
+            });
         }
     }
-    out.push_str("]}");
     out
 }
 
@@ -973,63 +913,28 @@ fn merged_properties(parsed: &ParsedXisf, image: &XisfImage) -> BTreeMap<String,
     out
 }
 
-fn header_value_to_json(value: &HeaderValue) -> String {
-    match value {
-        HeaderValue::Bool(flag) => {
-            if *flag {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        }
-        HeaderValue::Int(v) => v.to_string(),
-        HeaderValue::Float(v) => {
-            if v.is_finite() {
-                v.to_string()
-            } else {
-                "null".to_string()
-            }
-        }
-        HeaderValue::String(v) => format!("\"{}\"", escape_json(v)),
-    }
-}
-
-fn header_to_json(header: &BTreeMap<String, HeaderValue>) -> String {
-    let mut out = String::from("{");
-    let mut first = true;
-    for (key, value) in header {
-        if !first {
-            out.push(',');
-        }
-        first = false;
-        out.push('"');
-        out.push_str(&escape_json(key));
-        out.push_str("\":");
-        out.push_str(&header_value_to_json(value));
-    }
-    out.push('}');
-    out
-}
-
-fn escape_json(input: &str) -> String {
-    let mut out = String::new();
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `"\"KEY\":value"` as the WASM meta JSON would contain it: checks the
+    /// extname, the format, the header, then the properties.
+    fn meta_has(image: &Image, expected: &str) -> bool {
+        let (key, value) = expected.split_once("\":").expect("\"key\":value");
+        let key = key.trim_matches('"');
+        let key = if key == "bitpix" { "BITPIX" } else { key };
+        let value = value.trim_matches('"');
+        match key {
+            "extname" => image.extname.as_deref() == Some(value),
+            "format" => (value == "xisf") == (image.format == Format::Xisf),
+            _ => image
+                .header
+                .get(key)
+                .or_else(|| image.properties.get(key))
+                .map(|v| v.to_text() == value)
+                .unwrap_or(false),
+        }
+    }
 
     pub(crate) struct ImageSpec<'a> {
         pub(crate) geometry: &'a str,
@@ -1169,11 +1074,11 @@ mod tests {
         assert_eq!(parsed.images[0].location_method, "attachment");
 
         let decoded = decode_image(&xisf, &parsed, 0).expect("decode should succeed");
-        assert_eq!(decoded.image.len(), 4);
-        assert!((decoded.image[0] - 100.0).abs() < f32::EPSILON);
-        assert!((decoded.image[3] - 400.0).abs() < f32::EPSILON);
-        assert!(decoded.meta_json.contains("\"format\":\"xisf\""));
-        assert!(decoded.meta_json.contains("\"bitpix\":-32"));
+        assert_eq!(decoded.data.len(), 4);
+        assert!((decoded.data[0] - 100.0).abs() < f32::EPSILON);
+        assert!((decoded.data[3] - 400.0).abs() < f32::EPSILON);
+        assert!(meta_has(&decoded, "\"format\":\"xisf\""));
+        assert!(meta_has(&decoded, "\"bitpix\":-32"));
     }
 
     #[test]
@@ -1202,8 +1107,8 @@ mod tests {
 
         let parsed = parse_xisf(&xisf, true).expect("parse should succeed");
         let decoded = decode_image(&xisf, &parsed, 0).expect("decode should succeed");
-        assert_eq!(decoded.image.len(), 16);
-        for (i, v) in decoded.image.iter().enumerate() {
+        assert_eq!(decoded.data.len(), 16);
+        for (i, v) in decoded.data.iter().enumerate() {
             assert!((v - i as f32).abs() < f32::EPSILON);
         }
     }
@@ -1214,7 +1119,7 @@ mod tests {
         let xisf = build_minimal_xisf("2:2", "UInt8", &pixels, None, None);
         let parsed = parse_xisf(&xisf, true).expect("parse should succeed");
         let decoded = decode_image(&xisf, &parsed, 0).expect("decode should succeed");
-        assert!(decoded.meta_json.contains("\"OBSERVER\":\"TEST\""));
+        assert!(meta_has(&decoded, "\"OBSERVER\":\"TEST\""));
     }
 
     #[test]
@@ -1235,22 +1140,22 @@ mod tests {
         assert_eq!(parsed.images[0].channels(), 3);
         assert_eq!(parsed.logical_hdu_count(), 3);
 
-        let summary = summary_to_json(&parsed);
-        assert!(summary.contains("\"extname\":\"R\""));
-        assert!(summary.contains("\"extname\":\"G\""));
-        assert!(summary.contains("\"extname\":\"B\""));
+        let summary = format!("{:?}", logical_hdus(&parsed));
+        assert!(summary.contains("extname: Some(\"R\")"));
+        assert!(summary.contains("extname: Some(\"G\")"));
+        assert!(summary.contains("extname: Some(\"B\")"));
 
         let r = decode_image(&xisf, &parsed, 0).expect("R");
         let g = decode_image(&xisf, &parsed, 1).expect("G");
         let b = decode_image(&xisf, &parsed, 2).expect("B");
-        assert_eq!(r.image.len(), 4);
-        assert!((r.image[0] - 10.0).abs() < f32::EPSILON);
-        assert!((g.image[0] - 20.0).abs() < f32::EPSILON);
-        assert!((b.image[3] - 33.0).abs() < f32::EPSILON);
+        assert_eq!(r.data.len(), 4);
+        assert!((r.data[0] - 10.0).abs() < f32::EPSILON);
+        assert!((g.data[0] - 20.0).abs() < f32::EPSILON);
+        assert!((b.data[3] - 33.0).abs() < f32::EPSILON);
 
-        assert!(r.meta_json.contains("\"extname\":\"R\""));
-        assert!(g.meta_json.contains("\"FIXI_CHANNEL\":1"));
-        assert!(b.meta_json.contains("\"FIXI_COLORSPACE\":\"RGB\""));
+        assert!(meta_has(&r, "\"extname\":\"R\""));
+        assert!(meta_has(&g, "\"FIXI_CHANNEL\":1"));
+        assert!(meta_has(&b, "\"FIXI_COLORSPACE\":\"RGB\""));
     }
 
     fn build_inline_xisf(geometry: &str, sample_format: &str, payload_b64: &str, embedded: bool) -> Vec<u8> {
@@ -1317,7 +1222,7 @@ mod tests {
         let parsed = parse_xisf(&bytes, true).expect("parse should succeed");
         assert!(parsed.images[0].checksum.is_some());
         let decoded = decode_image(&bytes, &parsed, 0).expect("decode should succeed");
-        assert_eq!(decoded.image.len(), 4);
+        assert_eq!(decoded.data.len(), 4);
     }
 
     #[test]
@@ -1339,7 +1244,7 @@ mod tests {
         let bytes = build_xisf_with_raw_xml(&xml, &pixels);
         let parsed = parse_xisf(&bytes, true).expect("parse should succeed");
         let err = decode_image(&bytes, &parsed, 0).unwrap_err();
-        assert!(err.contains("checksum"));
+        assert!(matches!(err, Error::Checksum { image: 0, .. }), "{err}");
     }
 
     #[test]
@@ -1382,18 +1287,10 @@ mod tests {
 
         // properties surface in the meta JSON
         let decoded = decode_image(&bytes, &parsed, 0).expect("decode should succeed");
-        assert!(decoded
-            .meta_json
-            .contains("\"XISF:CreatorApplication\":\"PixInsight 1.8\""));
-        assert!(decoded
-            .meta_json
-            .contains("\"Observation:Time:Start\":\"2019-12-11T18:36:09.490\""));
-        assert!(decoded
-            .meta_json
-            .contains("\"Instrument:Camera:Name\":\"FLI Camera Plugin 2.0\""));
-        assert!(decoded
-            .meta_json
-            .contains("\"Instrument:Telescope:Aperture\":0.5"));
+        assert!(meta_has(&decoded, "\"XISF:CreatorApplication\":\"PixInsight 1.8\""));
+        assert!(meta_has(&decoded, "\"Observation:Time:Start\":\"2019-12-11T18:36:09.490\""));
+        assert!(meta_has(&decoded, "\"Instrument:Camera:Name\":\"FLI Camera Plugin 2.0\""));
+        assert!(meta_has(&decoded, "\"Instrument:Telescope:Aperture\":0.5"));
     }
 
     #[test]
@@ -1406,9 +1303,9 @@ mod tests {
         assert_eq!(parsed.images.len(), 1);
         assert_eq!(parsed.images[0].location_method, "inline");
         let decoded = decode_image(&xisf, &parsed, 0).expect("decode should succeed");
-        assert_eq!(decoded.image.len(), 9);
-        assert!((decoded.image[0] - 5.0).abs() < f32::EPSILON);
-        assert!((decoded.image[8] - 13.0).abs() < f32::EPSILON);
+        assert_eq!(decoded.data.len(), 9);
+        assert!((decoded.data[0] - 5.0).abs() < f32::EPSILON);
+        assert!((decoded.data[8] - 13.0).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -1420,8 +1317,8 @@ mod tests {
         let parsed = parse_xisf(&xisf, true).expect("parse should succeed");
         assert_eq!(parsed.images[0].location_method, "embedded");
         let decoded = decode_image(&xisf, &parsed, 0).expect("decode should succeed");
-        assert!((decoded.image[0] - 1.0).abs() < f32::EPSILON);
-        assert!((decoded.image[3] - 4.0).abs() < f32::EPSILON);
+        assert!((decoded.data[0] - 1.0).abs() < f32::EPSILON);
+        assert!((decoded.data[3] - 4.0).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -1439,9 +1336,9 @@ mod tests {
         let r = decode_image(&xisf, &parsed, 0).expect("R");
         let g = decode_image(&xisf, &parsed, 1).expect("G");
         let b = decode_image(&xisf, &parsed, 2).expect("B");
-        assert!((r.image[0] - 10.0).abs() < f32::EPSILON);
-        assert!((g.image[1] - 21.0).abs() < f32::EPSILON);
-        assert!((b.image[3] - 33.0).abs() < f32::EPSILON);
+        assert!((r.data[0] - 10.0).abs() < f32::EPSILON);
+        assert!((g.data[1] - 21.0).abs() < f32::EPSILON);
+        assert!((b.data[3] - 33.0).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -1459,22 +1356,20 @@ mod tests {
         assert_eq!(parsed.images[0].geometry, vec![2, 2]);
         assert_eq!(parsed.images[1].geometry, vec![3, 3]);
 
-        let summary = summary_to_json(&parsed);
-        assert!(summary.contains("\"index\":0"));
-        assert!(summary.contains("\"index\":1"));
+        assert_eq!(logical_hdus(&parsed).iter().map(|h| h.index).collect::<Vec<_>>(), vec![0, 1]);
 
         let first = decode_image(&xisf, &parsed, 0).expect("decode #0");
-        assert_eq!(first.image.len(), 4);
-        assert!((first.image[0] - 10.0).abs() < f32::EPSILON);
+        assert_eq!(first.data.len(), 4);
+        assert!((first.data[0] - 10.0).abs() < f32::EPSILON);
 
         let second = decode_image(&xisf, &parsed, 1).expect("decode #1");
-        assert_eq!(second.image.len(), 9);
-        assert!((second.image[0] - 1.0).abs() < f32::EPSILON);
-        assert!((second.image[8] - 9.0).abs() < f32::EPSILON);
+        assert_eq!(second.data.len(), 9);
+        assert!((second.data[0] - 1.0).abs() < f32::EPSILON);
+        assert!((second.data[8] - 9.0).abs() < f32::EPSILON);
 
         // out-of-range request fails predictably
         let err = decode_image(&xisf, &parsed, 2).unwrap_err();
-        assert!(err.contains("out of range"));
+        assert!(err.to_string().contains("out of range"), "{err}");
     }
 
     #[test]
@@ -1499,11 +1394,11 @@ mod tests {
         let decoded = decode_image(&xisf, &parsed, 0).expect("decode should succeed");
 
         // Confirm WCS-relevant keywords survive into the synthesised header
-        assert!(decoded.meta_json.contains("\"CTYPE1\":\"RA---TAN\""));
-        assert!(decoded.meta_json.contains("\"CTYPE2\":\"DEC--TAN\""));
-        assert!(decoded.meta_json.contains("\"CRVAL1\":150"));
-        assert!(decoded.meta_json.contains("\"CRVAL2\":-30.5"));
-        assert!(decoded.meta_json.contains("\"CRPIX1\":1"));
-        assert!(decoded.meta_json.contains("\"EQUINOX\":2000"));
+        assert!(meta_has(&decoded, "\"CTYPE1\":\"RA---TAN\""));
+        assert!(meta_has(&decoded, "\"CTYPE2\":\"DEC--TAN\""));
+        assert!(meta_has(&decoded, "\"CRVAL1\":150"));
+        assert!(meta_has(&decoded, "\"CRVAL2\":-30.5"));
+        assert!(meta_has(&decoded, "\"CRPIX1\":1"));
+        assert!(meta_has(&decoded, "\"EQUINOX\":2000"));
     }
 }

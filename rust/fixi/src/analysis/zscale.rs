@@ -1,17 +1,59 @@
-pub(crate) fn parse_f32_le_values(bytes: &[u8]) -> Result<Vec<f64>, String> {
-    if bytes.len() % 4 != 0 {
-        return Err("zscale input byte length must be a multiple of 4".to_string());
-    }
+//! zscale display range (IRAF algorithm), NaN-aware.
 
-    let mut out = Vec::with_capacity(bytes.len() / 4);
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let chunk = [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]];
-        out.push(f32::from_le_bytes(chunk) as f64);
-        i += 4;
-    }
+use crate::error::Error;
 
-    Ok(out)
+/// Options for [`zscale`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZscaleOptions {
+    /// Contrast; non-positive or non-finite values fall back to 0.25.
+    pub contrast: f64,
+    /// Number of samples (clamped to 8..=1 000 000).
+    pub numsamples: usize,
+    /// Samples per image line.
+    pub perline: usize,
+}
+
+impl Default for ZscaleOptions {
+    fn default() -> Self {
+        Self {
+            contrast: 0.25,
+            numsamples: 600,
+            perline: 120,
+        }
+    }
+}
+
+/// Display range computed by [`zscale`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct ZscaleResult {
+    /// Lower bound.
+    pub z1: f64,
+    /// Upper bound.
+    pub z2: f64,
+    /// Number of finite samples used.
+    pub samples: usize,
+}
+
+/// zscale range of a `width` x `height` image (row-major). Non-finite pixels
+/// are never sampled; an image with none finite gives `(0, 0, 0 samples)`.
+pub fn zscale(
+    data: &[f32],
+    width: usize,
+    height: usize,
+    opts: &ZscaleOptions,
+) -> Result<ZscaleResult, Error> {
+    let values: Vec<f64> = data.iter().map(|&v| v as f64).collect();
+    let (z1, z2, samples) = compute_zscale_range(
+        &values,
+        width,
+        height,
+        opts.contrast,
+        opts.numsamples,
+        opts.perline,
+    )
+    .map_err(Error::InvalidArgument)?;
+    Ok(ZscaleResult { z1, z2, samples })
 }
 
 pub(crate) fn compute_zscale_range(
@@ -32,8 +74,13 @@ pub(crate) fn compute_zscale_range(
         0.25
     };
     let numsamples = numsamples.clamp(8, 1_000_000);
-    let mut samples =
-        sample_zscale_values(data, width, height, numsamples, perline.clamp(1, usize::MAX));
+    let mut samples = sample_zscale_values(
+        data,
+        width,
+        height,
+        numsamples,
+        perline.clamp(1, usize::MAX),
+    );
 
     if samples.is_empty() {
         return Ok((0.0, 0.0, 0));
@@ -105,7 +152,9 @@ fn sample_zscale_values(
 
     let samples_goal = max_samples.clamp(8, 1_000_000);
     let samples_per_line = perline.max(1).min(w);
-    let row_budget = ((samples_goal as f64) / (samples_per_line as f64)).ceil().max(1.0) as usize;
+    let row_budget = ((samples_goal as f64) / (samples_per_line as f64))
+        .ceil()
+        .max(1.0) as usize;
     let row_step = (h / row_budget).max(1);
     let col_step = (w / samples_per_line).max(1);
 
@@ -267,6 +316,9 @@ mod tests {
     #[test]
     fn all_nan_image_gives_a_finite_empty_range() {
         let data = vec![f64::NAN; 100];
-        assert_eq!(compute_zscale_range(&data, 10, 10, 0.25, 600, 120).unwrap(), (0.0, 0.0, 0));
+        assert_eq!(
+            compute_zscale_range(&data, 10, 10, 0.25, 600, 120).unwrap(),
+            (0.0, 0.0, 0)
+        );
     }
 }

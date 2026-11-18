@@ -12,8 +12,11 @@ for JS9 integration.
 
 ## Current Status
 
-- Rust/WASM FITS parser and image extractor are implemented in `rust/fixi-core`.
+- Rust FITS / XISF reader in `rust/fixi`, exposed to JavaScript by the WASM
+  binding in `rust/fixi-wasm`.
 - TypeScript runtime and JS9 adapter layer are implemented in `src/*.ts`.
+- Each source is copied into WASM memory once and parsed once; repeated
+  `extractHDU` calls on the same source reuse that document.
 - JS9 compatibility helpers (`configureForJS9`, options normalization, strict checks)
   are provided by `Fixi`.
 - Integer FITS pixels equal to `BLANK` are decoded as `NaN` (compared on the
@@ -108,8 +111,22 @@ Global/browser object and CommonJS export: `Fixi`
 - `src/*.ts`: TypeScript implementation (WASM loader + adapter + API).
 - `dist/fixi.js`: JS API consumed by JS9.
 - `dist/fixi_core.wasm`: Rust/WASM runtime artifact.
-- `rust/fixi-core`: Rust crate implementing FITS parsing/decoding.
-- `test`: API and fixture tests.
+- `rust/`: Cargo workspace.
+  - `rust/fixi`: pure Rust library (`#![forbid(unsafe_code)]`, no global
+    state, no JSON). `Document::from_bytes` parses a FITS or XISF file once;
+    `read_image` decodes an HDU into an `Image`; `zscale` and `star_metrics`
+    analyse `f32` pixels. Typed `Error`, non-fatal `Warning`s. Features:
+    `xisf`, `analysis` (both default), `serde`. Usable natively.
+  - `rust/fixi-wasm`: the WASM binding (`fixi_core.wasm`). Owns all `unsafe`
+    and all JSON. Handle-based C ABI: a file is handed over once
+    (`fixi_doc_open`) and queried many times (`fixi_doc_summary`,
+    `fixi_doc_read_image`, `fixi_img_*`); results and errors come back in
+    buffer handles (`fixi_buf_*`); `fixi_zscale` / `fixi_star_metrics` run
+    directly on an image's pixels in WASM memory.
+  - `rust/fixi-crosscheck`: native tests comparing `fixi` with cfitsio
+    (through the `fitsio` crate). Not part of the default build.
+- `test`: API and fixture tests; `test/data/snapshots` freezes the JSON
+  shapes the WASM core emits.
 - `test/data`: real FITS/XISF fixtures.
 
 ## Build
@@ -122,6 +139,13 @@ npm run build
 
 ```sh
 npm test
+```
+
+Cross-check against cfitsio (needs `libcfitsio`, e.g. `brew install cfitsio`
+or `apt-get install libcfitsio-dev`):
+
+```sh
+npm run test:crosscheck
 ```
 
 ## Publishing

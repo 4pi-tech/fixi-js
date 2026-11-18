@@ -1,0 +1,29 @@
+[package]
+name = "fixi"
+version = "0.9.0"
+description = "Pure Rust FITS / XISF reader and image analysis (zscale, star metrics)."
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = ["xisf", "analysis"]
+# XISF documents (XML header, zlib / lz4 / zstd blocks, checksums).
+xisf = ["dep:quick-xml", "dep:lz4_flex", "dep:ruzstd", "dep:base64", "dep:sha1", "dep:sha2", "dep:sha3"]
+# zscale and star detection / HFR / FWHM.
+analysis = []
+# `Serialize` on the public data types.
+serde = ["dep:serde"]
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+quick-xml = { version = "0.36", default-features = false, optional = true }
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode"], optional = true }
+ruzstd = { version = "0.7", default-features = false, features = ["std"], optional = true }
+base64 = { version = "0.22", default-features = false, features = ["std"], optional = true }
+sha1 = { version = "0.10", default-features = false, optional = true }
+sha2 = { version = "0.10", default-features = false, optional = true }
+sha3 = { version = "0.10", default-features = false, optional = true }
+serde = { version = "1", default-features = false, features = ["std", "derive"], optional = true }
