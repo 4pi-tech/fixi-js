@@ -36,8 +36,24 @@ pack float.gzip2.q4.fits.fz    float32.fits -g2 -q42 4
 # Lossless floats: GZIP_COMPRESSED_DATA / gzip of the raw IEEE bytes.
 pack float.lossless.fits.fz    float32.fits -g -q 0
 
-# Phase B codecs (fixi reports them as unsupported until implemented).
-pack int16.hcomp.fits.fz    int16.fits -h
-pack mask.plio.fits.fz      mask-i16.fits -p
+# HCOMPRESS_1: lossless, lossy (scale 4 x noise), the lossy file with
+# SMOOTH = 1 patched in (fpack never writes it; funpack -S would), and on
+# quantized floats (cfitsio's 64-bit path).
+pack int16.hcomp.fits.fz       int16.fits -h
+pack int16.hcomp.s4.fits.fz    int16.fits -h -s 4
+pack float.hcomp.q4.fits.fz    float32.fits -h -q42 4
+node -e '
+  const fs = require("fs");
+  const [src, dst] = process.argv.slice(1);
+  const b = fs.readFileSync(src);
+  const at = b.indexOf("ZNAME2  = \x27SMOOTH");
+  const val = b.indexOf("ZVAL2   =", at);
+  if (at < 0 || val < 0) throw new Error("no SMOOTH parameter");
+  b.write("ZVAL2   =                    1 / HCOMPRESS smooth option".padEnd(80, " "), val, "latin1");
+  fs.writeFileSync(dst, b);
+' "$out/int16.hcomp.s4.fits.fz" "$out/int16.hcomp.s4.smooth.fits.fz"
+
+# PLIO_1 (positive integer masks).
+pack mask.plio.fits.fz         mask-i16.fits -p
 
 ls -l "$out"

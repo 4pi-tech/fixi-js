@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.11.0
+
+Tile-compressed FITS images, phase B (spec 1): every codec of the
+standard is now decoded.
+
+- `HCOMPRESS_1`, translated from cfitsio's `fits_hdecompress.c`: quadtree
+  bit planes, Huffman codes, inverse H-transform, lossy streams
+  (`scale > 1`) and smoothing (`SMOOTH = 1`, which spec 1 allowed to leave
+  unsupported). 8/16-bit images follow cfitsio's 32-bit path, others its
+  64-bit one, quantized floats included.
+- `PLIO_1`, translated from cfitsio's `pl_l2pi` (IRAF pixel lists).
+- New fixtures: lossy HCOMPRESS (`-s 4`), the same with `SMOOTH = 1`, and
+  HCOMPRESS on quantized floats. The cfitsio cross-check now covers 29 image
+  HDUs, all bit-identical; the Node test checks the lossless codecs against
+  the originals and lossy HCOMPRESS against the noise level.
+
 ## 0.10.0
 
 Tile-compressed FITS images, phase A (spec 1).

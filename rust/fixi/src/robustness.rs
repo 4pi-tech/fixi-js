@@ -103,6 +103,9 @@ fn mutated_compressed_fixtures_never_panic() {
         "compressed/tiles/float.q4.d2.fits.fz",
         "compressed/tiles/float.lossless.fits.fz",
         "compressed/tiles/mask.plio.fits.fz",
+        "compressed/tiles/int16.hcomp.fits.fz",
+        "compressed/tiles/int16.hcomp.s4.smooth.fits.fz",
+        "compressed/tiles/float.hcomp.q4.fits.fz",
     ];
     for (i, rel) in fixtures.iter().enumerate() {
         mutate_and_exercise(0x2545_F491_4F6C_DD1D + i as u64, &fixture(rel), 60);
@@ -128,11 +131,10 @@ fn every_compressed_fixture_decodes() {
                 assert_eq!(image.data.len(), image.shape.iter().product::<usize>(), "{name}");
                 decoded += 1;
             }
-            Err(crate::Error::Unsupported { .. }) if name.contains("hcomp") || name.contains("plio") => {}
             Err(e) => panic!("{name}: {e}"),
         }
     }
-    assert!(decoded >= 13, "{decoded} compressed fixtures decoded");
+    assert!(decoded >= 18, "{decoded} compressed fixtures decoded");
 }
 
 #[cfg(feature = "xisf")]

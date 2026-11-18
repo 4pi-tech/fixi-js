@@ -2,6 +2,8 @@
 //! `ZIMAGE = T`, one compressed tile per row.
 
 mod dither;
+mod hcompress;
+mod plio;
 mod rice;
 
 use std::collections::BTreeMap;
@@ -77,6 +79,8 @@ pub(crate) struct TiledInfo {
     zdither0: i64,
     blocksize: usize,
     bytepix: usize,
+    /// HCOMPRESS_1 `SMOOTH` parameter.
+    smooth: bool,
 }
 
 impl TiledInfo {
@@ -195,6 +199,7 @@ fn read_info(hdu: usize, header: &BTreeMap<String, Value>) -> Result<TiledInfo, 
         zdither0: int(header, "ZDITHER0").unwrap_or(1),
         blocksize: positive("BLOCKSIZE", 32)?,
         bytepix: positive("BYTEPIX", 4)?,
+        smooth: params.get("SMOOTH").copied().unwrap_or(0) != 0,
     })
 }
 
@@ -348,14 +353,11 @@ struct Columns {
 pub(crate) fn decode(bytes: &[u8], hdu: &ParsedHdu, info: &TiledInfo, strict: bool) -> Result<Image, Error> {
     let index = hdu.index;
     let codec_name = info.codec_name.as_str();
-    match &info.codec {
-        Codec::Hcompress1 | Codec::Plio1 | Codec::Other(_) => {
-            return Err(Error::Unsupported {
-                hdu: Some(index),
-                what: format!("{} tile compression", codec_name),
-            })
-        }
-        _ => {}
+    if let Codec::Other(_) = &info.codec {
+        return Err(Error::Unsupported {
+            hdu: Some(index),
+            what: format!("{} tile compression", codec_name),
+        });
     }
     if info.znaxis.is_empty() {
         return Err(Error::NotAnImage { hdu: index });
@@ -449,7 +451,7 @@ pub(crate) fn decode(bytes: &[u8], hdu: &ParsedHdu, info: &TiledInfo, strict: bo
         }
         let tile_pixels: usize = size.iter().product();
 
-        let raw = tile_raw(&table, &columns, info, t, tile_pixels)?;
+        let raw = tile_raw(&table, &columns, info, t, &size)?;
         if raw.len() != tile_pixels {
             return Err(decompression(
                 index,
@@ -575,14 +577,15 @@ pub(crate) fn decode(bytes: &[u8], hdu: &ParsedHdu, info: &TiledInfo, strict: bo
 }
 
 /// Raw values of tile `t` (0-based), from whichever column holds it.
-fn tile_raw(table: &Table, columns: &Columns, info: &TiledInfo, t: usize, tile_pixels: usize) -> Result<Raw, Error> {
+fn tile_raw(table: &Table, columns: &Columns, info: &TiledInfo, t: usize, size: &[usize]) -> Result<Raw, Error> {
+    let tile_pixels: usize = size.iter().product();
     let hdu = table.hdu;
     let codec = info.codec_name.as_str();
     let float_image = info.zbitpix < 0;
     let native = (info.zbitpix.unsigned_abs() / 8) as usize;
     let cap = tile_pixels.saturating_mul(8);
 
-    let (data, _) = table.array(t, columns.compressed)?;
+    let (data, element) = table.array(t, columns.compressed)?;
     if !data.is_empty() {
         // Quantized floats are stored as 4-byte integers; lossless floats
         // (ZQUANTIZ = 'NONE') as the floats themselves.
@@ -614,7 +617,40 @@ fn tile_raw(table: &Table, columns: &Columns, info: &TiledInfo, t: usize, tile_p
                     .map(Raw::Ints)
                     .map_err(|reason| decompression(hdu, codec, format!("tile {}: {}", t + 1, reason)))
             }
-            _ => Err(Error::Unsupported {
+            Codec::Hcompress1 => {
+                if lossless_float {
+                    return Err(decompression(hdu, codec, "HCOMPRESS_1 cannot hold unquantized floats"));
+                }
+                // 2-D tiles: axis 1 is the fast one; any further axes of
+                // length > 1 are not representable.
+                let fast = size.first().copied().unwrap_or(1);
+                let slow = size.get(1).copied().unwrap_or(1);
+                if fast * slow != tile_pixels {
+                    return Err(decompression(hdu, codec, format!("tile {} is not 2-D: {:?}", t + 1, size)));
+                }
+                let narrow = info.zbitpix == 8 || info.zbitpix == 16;
+                hcompress::decode(data, (slow, fast), info.smooth, narrow)
+                    .map(Raw::Ints)
+                    .map_err(|reason| decompression(hdu, codec, format!("tile {}: {}", t + 1, reason)))
+            }
+            Codec::Plio1 => {
+                // The line list is 16-bit words (cfitsio reads it as TSHORT).
+                let words: Vec<i16> = match element {
+                    b'I' => data.chunks_exact(2).map(|c| i16::from_be_bytes([c[0], c[1]])).collect(),
+                    b'B' => data.iter().map(|&b| b as i16).collect(),
+                    other => {
+                        return Err(decompression(
+                            hdu,
+                            codec,
+                            format!("COMPRESSED_DATA of type '{}' cannot hold a line list", other as char),
+                        ))
+                    }
+                };
+                plio::decode(&words, tile_pixels)
+                    .map(Raw::Ints)
+                    .map_err(|reason| decompression(hdu, codec, format!("tile {}: {}", t + 1, reason)))
+            }
+            Codec::Other(_) => Err(Error::Unsupported {
                 hdu: Some(hdu),
                 what: format!("{} tile compression", codec),
             }),

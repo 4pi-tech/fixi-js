@@ -28,13 +28,13 @@ for JS9 integration.
   any image: `inspectFITS` lists them as `kind: "compressed-image"` with the
   logical `bitpix` / `axes` and a `compression: { type, tile, quantize }`
   entry, and the JS9 adapter picks them by default (fpack output keeps the
-  image in HDU 1 behind an empty primary). Supported codecs: `RICE_1`,
-  `GZIP_1`, `GZIP_2`, `NOCOMPRESS`; quantized floats with `NO_DITHER`,
-  `SUBTRACTIVE_DITHER_1` and `SUBTRACTIVE_DITHER_2`, null pixels (`ZBLANK`),
-  lossless floats (`ZQUANTIZ = 'NONE'`, `GZIP_COMPRESSED_DATA`) and
-  `UNCOMPRESSED_DATA` tiles. Pixels match cfitsio bit for bit
-  (`npm run test:crosscheck`). `HCOMPRESS_1` and `PLIO_1` are reported as
-  unsupported, never decoded wrongly or binned as tables.
+  image in HDU 1 behind an empty primary). All codecs of the standard are
+  supported: `RICE_1`, `GZIP_1`, `GZIP_2`, `HCOMPRESS_1` (lossless and
+  lossy, with or without `SMOOTH`), `PLIO_1` and `NOCOMPRESS`; quantized
+  floats with `NO_DITHER`, `SUBTRACTIVE_DITHER_1` and
+  `SUBTRACTIVE_DITHER_2`, null pixels (`ZBLANK`), lossless floats
+  (`ZQUANTIZ = 'NONE'`, `GZIP_COMPRESSED_DATA`) and `UNCOMPRESSED_DATA`
+  tiles. Pixels match cfitsio bit for bit (`npm run test:crosscheck`).
 - gzip FITS payloads are decoded directly in `fixi-js`.
 - bzip2 FITS payloads support:
   - registered decoders via `Fixi.registerCompressionDecoder("bzip2", fn)` (browser/Node)
@@ -174,9 +174,16 @@ This package is configured for restricted publishing under `@onekiloparsec`.
 
 ## Third-party code
 
-`rust/fixi/src/fits/tiled/rice.rs` is a translation of the Rice decoder in
-cfitsio's `ricecomp.c` (R. White), and the dithering sequence in
-`rust/fixi/src/fits/tiled/dither.rs` follows cfitsio's `imcompress.c`.
+Translated from cfitsio, in `rust/fixi/src/fits/tiled/`:
+
+- `rice.rs`: the Rice decoder of `ricecomp.c` (R. White);
+- `hcompress.rs`: the H-compress decoder of `fits_hdecompress.c` (R. White,
+  STScI; Copyright (c) 1993 Association of Universities for Research in
+  Astronomy, produced under NASA contract NAS5-26555);
+- `plio.rs`: the IRAF pixel-list decoder `pl_l2pi` of `pliocomp.c`
+  (D. Tody, NRAO);
+- `dither.rs` follows the dithering sequence of `imcompress.c`.
+
 cfitsio is distributed under this notice:
 
 > Copyright (Unpublished--all rights reserved under the copyright laws of

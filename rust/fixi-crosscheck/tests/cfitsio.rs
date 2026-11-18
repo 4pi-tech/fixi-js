@@ -90,7 +90,6 @@ fn cfitsio_pixels(file: &mut FitsFile, index: usize, count: usize) -> Vec<f64> {
 #[test]
 fn every_fixture_matches_cfitsio() {
     let mut images = 0;
-    let mut phase_b = 0;
     for path in fixtures() {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         let doc = Document::from_bytes(fixi_bytes(&path), &ParseOptions::new(Compliance::Compat))
@@ -123,13 +122,6 @@ fn every_fixture_matches_cfitsio() {
             }
 
             let codec = hdu.compression.as_ref().map(|c| c.codec.as_str());
-            if matches!(codec, Some("HCOMPRESS_1" | "PLIO_1")) {
-                // Phase B codecs: a clear error, never garbage.
-                let error = doc.read_image(hdu.index, &ReadOptions::default()).expect_err("phase B codec");
-                assert!(matches!(error, fixi::Error::Unsupported { .. }), "{at}: {error}");
-                phase_b += 1;
-                continue;
-            }
             let image = doc
                 .read_image(hdu.index, &ReadOptions::default())
                 .unwrap_or_else(|e| panic!("{at}: {e}"));
@@ -180,7 +172,6 @@ fn every_fixture_matches_cfitsio() {
             images += 1;
         }
     }
-    assert!(images >= 18, "only {images} images compared");
-    assert_eq!(phase_b, 2, "HCOMPRESS_1 and PLIO_1 fixtures");
-    eprintln!("cfitsio cross-check: {images} image HDUs identical, {phase_b} phase-B codecs refused");
+    assert!(images >= 29, "only {images} images compared");
+    eprintln!("cfitsio cross-check: {images} image HDUs identical");
 }

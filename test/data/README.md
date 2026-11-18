@@ -42,4 +42,7 @@ All fixtures were copied from local source files under:
   int16 mask). Regenerate with `sh test/data/scripts/make-fpack-fixtures.sh`
   (`brew install cfitsio` or `apt install libcfitsio-bin`); the script lists
   the fpack flags behind every file. Quantized fixtures use the fixed
-  dithering seed 42 so they are reproducible.
+  dithering seed 42 so they are reproducible; fpack still stamps a date in
+  the CHECKSUM card, so regenerating rewrites those cards in every file.
+  `int16.hcomp.s4.smooth.fits.fz` is `int16.hcomp.s4.fits.fz` with
+  `ZVAL2` (SMOOTH) patched to 1, since fpack never writes it.

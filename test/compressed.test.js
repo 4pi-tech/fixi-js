@@ -15,7 +15,9 @@ const LOSSLESS = {
   "int16.none.fits.fz": "int16.fits",
   "int16.tiles2d.rice.fits.fz": "int16.fits",
   "int16-blank.rice.fits.fz": "int16-blank.fits",
-  "float.lossless.fits.fz": "float32.fits"
+  "float.lossless.fits.fz": "float32.fits",
+  "int16.hcomp.fits.fz": "int16.fits",
+  "mask.plio.fits.fz": "mask-i16.fits"
 };
 const LOSSY = [
   "float.q4.d1.fits.fz",
@@ -23,7 +25,8 @@ const LOSSY = [
   "float.q4.nodither.fits.fz",
   "float.tiles2d.d1.fits.fz",
   "float.gzip2.q4.fits.fz",
-  "withnulls.rice.fits.fz"
+  "withnulls.rice.fits.fz",
+  "float.hcomp.q4.fits.fz"
 ];
 
 function samePixels(a, b, where) {
@@ -65,8 +68,8 @@ async function run() {
     assert.equal(got.dmin, want.dmin, `${packed}: dmin`);
     assert.equal(got.dmax, want.dmax, `${packed}: dmax`);
     assert.equal(got.blankCount, want.blankCount, `${packed}: blankCount`);
-    assert.equal(got.head.NAXIS1, 300);
-    assert.equal(got.head.OBJECT, "M57 crop");
+    assert.equal(got.head.NAXIS1, want.head.NAXIS1);
+    if (original !== "mask-i16.fits") assert.equal(got.head.OBJECT, "M57 crop");
     assert.equal(got.head.ZIMAGE, undefined, `${packed}: compression keywords removed`);
     assert.equal(got.head.TFORM1, undefined, `${packed}: table keywords removed`);
     assert.equal(got.head.FIXI_ORIG_BITPIX, want.head.FIXI_ORIG_BITPIX);
@@ -107,16 +110,26 @@ async function run() {
   const auto = await Fixi.extractHDU(source, 1, opts);
   assert.equal(auto.imtab, "image");
 
-  // 5) Phase B codecs: a clear error, not garbage and not a table.
-  for (const name of ["int16.hcomp.fits.fz", "mask.plio.fits.fz"]) {
-    const s = await Fixi.inspectFITS(read(name), opts);
-    assert.equal(s.hdus[1].kind, "compressed-image");
-    await assert.rejects(Fixi.extractHDU(read(name), 1, opts), (error) => {
-      assert.equal(error.code, "unsupported");
-      assert.match(error.message, /HCOMPRESS_1|PLIO_1/);
-      return true;
-    });
+  // 5) Lossy HCOMPRESS (scale 4 x noise), without and with smoothing:
+  //    close to the original, and smoothing changes pixels.
+  const int16 = (await Fixi.extractHDU(read("src/int16.fits"), 0, opts)).image;
+  const lossy = (await Fixi.extractHDU(read("int16.hcomp.s4.fits.fz"), 1, opts)).image;
+  const smooth = (await Fixi.extractHDU(read("int16.hcomp.s4.smooth.fits.fz"), 1, opts)).image;
+  let changed = 0;
+  let sq = 0;
+  for (let i = 0; i < int16.length; i += 1) {
+    sq += (lossy[i] - int16[i]) ** 2;
+    if (lossy[i] !== smooth[i]) changed += 1;
   }
+  const rms = Math.sqrt(sq / int16.length);
+  // Noise sigma from the median absolute difference of neighbouring pixels.
+  const diffs = [];
+  for (let i = 0; i + 1 < int16.length; i += 7) diffs.push(Math.abs(int16[i] - int16[i + 1]));
+  diffs.sort((x, y) => x - y);
+  const noise = diffs[diffs.length >> 1] / (0.6745 * Math.SQRT2);
+  // Lossy, but below the noise. (Bit-exactness is the cfitsio cross-check's job.)
+  assert.ok(rms > 1 && rms < noise, `lossy HCOMPRESS RMS error ${rms}, noise ${noise}`);
+  assert.ok(changed > int16.length / 10, `SMOOTH = 1 changed only ${changed} pixels`);
 
   // 6) Corrupted heap bytes: an error, never a crash.
   const broken = read("int16.rice.fits.fz");
@@ -127,7 +140,7 @@ async function run() {
     assert.ok(typeof error.message === "string");
   }
 
-  console.log(`compressed image tests passed (${Object.keys(LOSSLESS).length} lossless, ${LOSSY.length} quantized)`);
+  console.log(`compressed image tests passed (${Object.keys(LOSSLESS).length} lossless, ${LOSSY.length} quantized, lossy HCOMPRESS with and without smoothing)`);
 }
 
 run().catch((error) => {
