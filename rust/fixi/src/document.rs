@@ -147,6 +147,9 @@ impl Document {
                     index,
                     count: hdus.len(),
                 })?;
+                if let Some(info) = &hdu.tiled {
+                    return fits::tiled::decode(&self.bytes, hdu, info, self.options.strict());
+                }
                 if !hdu.is_image {
                     return Err(Error::NotAnImage { hdu: index });
                 }

@@ -9,6 +9,9 @@ use crate::header::Header;
 pub enum HduKind {
     /// An image with data (primary array, `IMAGE` extension, XISF channel).
     Image,
+    /// A tile-compressed image: `XTENSION = 'BINTABLE'` with `ZIMAGE = T`
+    /// (fpack, `*.fits.fz`). Read with `read_image` like any image.
+    CompressedImage,
     /// `XTENSION = 'BINTABLE'`.
     BinTable,
     /// `XTENSION = 'TABLE'`.
@@ -31,16 +34,32 @@ pub struct Hdu {
     pub extname: Option<String>,
     /// `XTENSION`, upper-cased; `None` for a primary HDU and for XISF.
     pub xtension: Option<String>,
-    /// `BITPIX` (for XISF, the FITS equivalent of the sample format).
+    /// `BITPIX` (for XISF, the FITS equivalent of the sample format; for a
+    /// compressed image, `ZBITPIX`).
     pub bitpix: Option<i32>,
     /// `NAXIS`.
     pub naxis: Option<i32>,
-    /// `NAXIS1..n`, empty when there is no data.
+    /// `NAXIS1..n` (`ZNAXISn` for a compressed image), empty when there is
+    /// no data.
     pub shape: Vec<usize>,
     /// Byte offset of the data section in the document.
     pub data_offset: usize,
     /// Byte length of the data section.
     pub data_len: usize,
+    /// Tile compression parameters, for [`HduKind::CompressedImage`].
+    pub compression: Option<Compression>,
+}
+
+/// How a tile-compressed image is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Compression {
+    /// `ZCMPTYPE`, e.g. `RICE_1`.
+    pub codec: String,
+    /// Tile size along each axis (`ZTILEn`).
+    pub tile: Vec<usize>,
+    /// `ZQUANTIZ` for quantized floating-point images, `None` otherwise.
+    pub quantize: Option<String>,
 }
 
 impl Hdu {
@@ -49,6 +68,7 @@ impl Hdu {
     pub fn kind_name(&self) -> String {
         match self.kind {
             HduKind::Image => "image".to_string(),
+            HduKind::CompressedImage => "compressed-image".to_string(),
             _ => self
                 .xtension
                 .as_deref()

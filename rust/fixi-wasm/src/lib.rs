@@ -452,8 +452,12 @@ fn warnings_json(warnings: &[Warning]) -> Json {
     )
 }
 
+fn compression_json(c: &fixi::Compression) -> Json {
+    json!({ "type": c.codec, "tile": c.tile, "quantize": c.quantize })
+}
+
 fn hdu_json(hdu: &Hdu) -> Json {
-    json!({
+    let mut out = json!({
         "index": hdu.index,
         "kind": hdu.kind_name(),
         "bitpix": hdu.bitpix,
@@ -463,7 +467,11 @@ fn hdu_json(hdu: &Hdu) -> Json {
         "dataOffset": hdu.data_offset,
         "dataLength": hdu.data_len,
         "cardCount": hdu.header.cards().len(),
-    })
+    });
+    if let Some(c) = &hdu.compression {
+        out["compression"] = compression_json(c);
+    }
+    out
 }
 
 fn summary_json(doc: &Document) -> Json {
@@ -494,6 +502,12 @@ fn image_json(image: &Image) -> Json {
     out.insert("warnings".into(), warnings_json(&image.warnings));
     out.insert("header".into(), header_json(&image.header));
     out.insert("cards".into(), json!(image.header.cards()));
+    if let Some(c) = &image.compression {
+        out.insert("compression".into(), compression_json(c));
+    }
+    if let Some(h) = &image.compressed_header {
+        out.insert("compressedHeader".into(), header_json(h));
+    }
     if image.format == Format::Xisf {
         let properties: &BTreeMap<String, Value> = &image.properties;
         out.insert(

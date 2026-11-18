@@ -30,6 +30,14 @@ interface FixiHduSummary {
   dataOffset: number;
   dataLength: number;
   cardCount: number;
+  /** Tile compression, for kind "compressed-image" (fpack, *.fits.fz). */
+  compression?: FixiCompression;
+}
+
+interface FixiCompression {
+  type: string;
+  tile: number[];
+  quantize: string | null;
 }
 
 interface FixiFitsSummary {
@@ -56,6 +64,10 @@ interface FixiImageResult {
   nanCount: number;
   /** Non-fatal anomalies met while decoding. */
   warnings: FixiWarning[];
+  /** For an image read from a tile-compressed HDU. */
+  compression?: FixiCompression;
+  /** Header of the compressed table (`header` is the image's). */
+  compressedHeader?: Record<string, any>;
 }
 
 interface FixiWarning {
@@ -75,6 +87,8 @@ interface FixiParsedHdu {
   extname: string | null;
   xtension: string | null;
   isImage: boolean;
+  /** BINTABLE with ZIMAGE = T: an image, never a table to bin. */
+  isCompressedImage?: boolean;
 }
 
 interface FixiTableColumn {

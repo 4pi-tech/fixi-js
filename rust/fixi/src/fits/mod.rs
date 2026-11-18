@@ -1,5 +1,8 @@
 //! FITS parsing (headers, HDU layout) and image decoding.
 
+pub(crate) mod heap;
+pub(crate) mod tiled;
+
 use std::collections::BTreeMap;
 
 use crate::error::{Error, Warning};
@@ -23,10 +26,27 @@ pub(crate) struct ParsedHdu {
     pub(crate) naxis: Option<i32>,
     pub(crate) axes: Vec<usize>,
     pub(crate) is_image: bool,
+    /// Compression keywords, for a tile-compressed image.
+    pub(crate) tiled: Option<tiled::TiledInfo>,
 }
 
 impl ParsedHdu {
     pub(crate) fn to_hdu(&self) -> Hdu {
+        if let Some(info) = &self.tiled {
+            return Hdu {
+                index: self.index,
+                kind: HduKind::CompressedImage,
+                header: Header::new(self.header.clone(), self.cards.clone()),
+                extname: self.extname.clone(),
+                xtension: self.xtension.clone(),
+                bitpix: Some(info.zbitpix),
+                naxis: Some(info.znaxis.len() as i32),
+                shape: info.znaxis.clone(),
+                data_offset: self.data_offset,
+                data_len: self.data_length,
+                compression: Some(info.public()),
+            };
+        }
         let kind = if self.is_image {
             HduKind::Image
         } else {
@@ -47,6 +67,46 @@ impl ParsedHdu {
             shape: self.axes.clone(),
             data_offset: self.data_offset,
             data_len: self.data_length,
+            compression: None,
+        }
+    }
+}
+
+/// Header values from cards. `HISTORY` and `COMMENT` cards are kept under
+/// numbered keys (`HISTORY__0`, ...).
+#[derive(Default)]
+pub(crate) struct HeaderBuilder {
+    pub(crate) values: BTreeMap<String, Value>,
+    history: usize,
+    comment: usize,
+}
+
+impl HeaderBuilder {
+    /// Adds one card. Keyword, indicator and value areas are decoded
+    /// separately: a lossy decode can widen invalid bytes, so offsets into a
+    /// decoded card are not card columns.
+    pub(crate) fn push(&mut self, card: &[u8]) {
+        let area = |from: usize, to: usize| String::from_utf8_lossy(card.get(from..to.min(card.len())).unwrap_or(&[])).into_owned();
+        let keyword = area(0, 8).trim().to_string();
+        if keyword.is_empty() || keyword == "END" {
+            return;
+        }
+        if card.get(8) == Some(&b'=') && card.get(9) == Some(&b' ') {
+            if let Some(value) = parse_card_value(&area(10, card.len())) {
+                self.values.insert(keyword, value);
+            }
+        } else if keyword == "HISTORY" {
+            self.values.insert(
+                format!("HISTORY__{}", self.history),
+                Value::String(area(8, card.len()).trim().to_string()),
+            );
+            self.history += 1;
+        } else if keyword == "COMMENT" {
+            self.values.insert(
+                format!("COMMENT__{}", self.comment),
+                Value::String(area(8, card.len()).trim().to_string()),
+            );
+            self.comment += 1;
         }
     }
 }
@@ -69,10 +129,8 @@ pub(crate) fn parse_hdus(bytes: &[u8], strict: bool) -> Result<Vec<ParsedHdu>, E
 
     while offset < bytes.len() {
         let header_start = offset;
-        let mut header: BTreeMap<String, Value> = BTreeMap::new();
+        let mut builder = HeaderBuilder::default();
         let mut cards: Vec<String> = Vec::new();
-        let mut history_count = 0usize;
-        let mut comment_count = 0usize;
 
         loop {
             if offset + FITS_CARD_SIZE > bytes.len() {
@@ -85,39 +143,13 @@ pub(crate) fn parse_hdus(bytes: &[u8], strict: bool) -> Result<Vec<ParsedHdu>, E
 
             let card_bytes = &bytes[offset..offset + FITS_CARD_SIZE];
             offset += FITS_CARD_SIZE;
-
-            // Decode the keyword, indicator and value areas separately: a
-            // lossy decode can widen invalid bytes, so byte offsets into the
-            // decoded card are not card columns.
             cards.push(String::from_utf8_lossy(card_bytes).into_owned());
-
-            let keyword = String::from_utf8_lossy(&card_bytes[0..8]).trim().to_string();
-            if keyword.is_empty() {
-                continue;
-            }
-
-            if keyword == "END" {
+            if card_bytes.starts_with(b"END     ") {
                 break;
             }
-
-            if card_bytes[8] == b'=' && card_bytes[9] == b' ' {
-                if let Some(value) = parse_card_value(&String::from_utf8_lossy(&card_bytes[10..])) {
-                    header.insert(keyword, value);
-                }
-            } else if keyword == "HISTORY" {
-                header.insert(
-                    format!("HISTORY__{}", history_count),
-                    Value::String(String::from_utf8_lossy(&card_bytes[8..]).trim().to_string()),
-                );
-                history_count += 1;
-            } else if keyword == "COMMENT" {
-                header.insert(
-                    format!("COMMENT__{}", comment_count),
-                    Value::String(String::from_utf8_lossy(&card_bytes[8..]).trim().to_string()),
-                );
-                comment_count += 1;
-            }
+            builder.push(card_bytes);
         }
+        let header = builder.values;
         let header_len = offset - header_start;
         let header_pad = padding_len(header_len);
 
@@ -205,6 +237,14 @@ pub(crate) fn parse_hdus(bytes: &[u8], strict: bool) -> Result<Vec<ParsedHdu>, E
 
         let extname = get_string(&header, "EXTNAME");
 
+        // A compressed image with unusable compression keywords is an error
+        // in strict mode and an ordinary binary table in compat mode.
+        let tiled = match tiled::detect(index, xtension.as_deref(), &header) {
+            Some(Ok(info)) => Some(info),
+            Some(Err(error)) if strict => return Err(error),
+            _ => None,
+        };
+
         hdus.push(ParsedHdu {
             index,
             header,
@@ -217,6 +257,7 @@ pub(crate) fn parse_hdus(bytes: &[u8], strict: bool) -> Result<Vec<ParsedHdu>, E
             naxis,
             axes,
             is_image,
+            tiled,
         });
         offset = next_offset;
         index += 1;
@@ -281,7 +322,7 @@ pub(crate) fn decode_image_hdu(bytes: &[u8], hdu: &ParsedHdu, strict: bool) -> R
     let bscale = get_f64(&hdu.header, "BSCALE").unwrap_or(1.0);
 
     let mut warnings: Vec<Warning> = Vec::new();
-    let blank = resolve_blank(hdu, bitpix, strict, &mut warnings)?;
+    let blank = resolve_blank(hdu.index, &hdu.header, bitpix, strict, &mut warnings)?;
 
     let mut decoder = PixelDecoder::new(pixel_count, bzero, bscale);
     // One loop per BITPIX: the BLANK test needs the raw stored integer,
@@ -314,6 +355,8 @@ pub(crate) fn decode_image_hdu(bytes: &[u8], hdu: &ParsedHdu, strict: bool) -> R
         header,
         properties: BTreeMap::new(),
         warnings,
+        compression: None,
+        compressed_header: None,
     })
 }
 
@@ -321,17 +364,18 @@ pub(crate) fn decode_image_hdu(bytes: &[u8], hdu: &ParsedHdu, strict: bool) -> R
 ///
 /// Only integer images have undefined pixels; the value is compared with the
 /// raw stored integer. Anything unusable is reported, not applied.
-fn resolve_blank(
-    hdu: &ParsedHdu,
+pub(crate) fn resolve_blank(
+    index: usize,
+    header: &BTreeMap<String, Value>,
     bitpix: i32,
     strict: bool,
     warnings: &mut Vec<Warning>,
 ) -> Result<Option<i64>, Error> {
-    let value = match hdu.header.get("BLANK") {
+    let value = match header.get("BLANK") {
         Some(value) => value,
         None => return Ok(None),
     };
-    let at = Some(hdu.index);
+    let at = Some(index);
 
     if bitpix < 0 {
         warnings.push(Warning::new(
@@ -339,7 +383,7 @@ fn resolve_blank(
             at,
             format!(
                 "HDU {}: BLANK ignored, it only applies to integer images (BITPIX = {})",
-                hdu.index, bitpix
+                index, bitpix
             ),
         ));
         return Ok(None);
@@ -354,7 +398,7 @@ fn resolve_blank(
             };
             if strict {
                 return Err(Error::InvalidKeyword {
-                    hdu: hdu.index,
+                    hdu: index,
                     key: "BLANK".to_string(),
                     reason: format!("expected an integer, got {}", shown),
                 });
@@ -362,7 +406,7 @@ fn resolve_blank(
             warnings.push(Warning::new(
                 "invalid_blank",
                 at,
-                format!("HDU {}: BLANK ignored, expected an integer, got {}", hdu.index, shown),
+                format!("HDU {}: BLANK ignored, expected an integer, got {}", index, shown),
             ));
             return Ok(None);
         }
@@ -380,7 +424,7 @@ fn resolve_blank(
             at,
             format!(
                 "HDU {}: BLANK = {} ignored, outside the range of BITPIX = {}",
-                hdu.index, blank, bitpix
+                index, blank, bitpix
             ),
         ));
         return Ok(None);

@@ -99,7 +99,8 @@ namespace FixiRustAdapterHdu {
       }
     }
 
-    const imageHdu = hdus.find((hdu) => hdu.kind === "image");
+    // fpack output has an empty primary HDU and the image in HDU 1.
+    const imageHdu = hdus.find((hdu) => hdu.kind === "image" || hdu.kind === "compressed-image");
     if (imageHdu) {
       return imageHdu.index;
     }
@@ -161,7 +162,9 @@ namespace FixiRustAdapterHdu {
       dmax: toNumberOrNaN(meta.dmax),
       blankCount: Number(meta.blankCount) || 0,
       nanCount: Number(meta.nanCount) || 0,
-      warnings: normalizeWarnings(meta.warnings)
+      warnings: normalizeWarnings(meta.warnings),
+      ...(meta.compression ? { compression: meta.compression } : {}),
+      ...(meta.compressedHeader ? { compressedHeader: normalizeHeader(meta.compressedHeader) } : {})
     };
   }
 

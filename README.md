@@ -24,6 +24,17 @@ for JS9 integration.
   `blankCount`, `nanCount` and `warnings`; `dmin`/`dmax` are taken over finite
   pixels only and are `NaN` when there is none. NaN pixels are ignored by
   zscale and by star detection.
+- Tile-compressed images (fpack, `*.fits.fz`; FITS 4.0 §10) are read like
+  any image: `inspectFITS` lists them as `kind: "compressed-image"` with the
+  logical `bitpix` / `axes` and a `compression: { type, tile, quantize }`
+  entry, and the JS9 adapter picks them by default (fpack output keeps the
+  image in HDU 1 behind an empty primary). Supported codecs: `RICE_1`,
+  `GZIP_1`, `GZIP_2`, `NOCOMPRESS`; quantized floats with `NO_DITHER`,
+  `SUBTRACTIVE_DITHER_1` and `SUBTRACTIVE_DITHER_2`, null pixels (`ZBLANK`),
+  lossless floats (`ZQUANTIZ = 'NONE'`, `GZIP_COMPRESSED_DATA`) and
+  `UNCOMPRESSED_DATA` tiles. Pixels match cfitsio bit for bit
+  (`npm run test:crosscheck`). `HCOMPRESS_1` and `PLIO_1` are reported as
+  unsupported, never decoded wrongly or binned as tables.
 - gzip FITS payloads are decoded directly in `fixi-js`.
 - bzip2 FITS payloads support:
   - registered decoders via `Fixi.registerCompressionDecoder("bzip2", fn)` (browser/Node)
@@ -160,3 +171,33 @@ This package is configured for restricted publishing under `@onekiloparsec`.
 
 - FITS standard material: https://fits.gsfc.nasa.gov
 - XISF specification: https://pixinsight.com/doc/docs/XISF-1.0-spec/XISF-1.0-spec.html
+
+## Third-party code
+
+`rust/fixi/src/fits/tiled/rice.rs` is a translation of the Rice decoder in
+cfitsio's `ricecomp.c` (R. White), and the dithering sequence in
+`rust/fixi/src/fits/tiled/dither.rs` follows cfitsio's `imcompress.c`.
+cfitsio is distributed under this notice:
+
+> Copyright (Unpublished--all rights reserved under the copyright laws of
+> the United States), U.S. Government as represented by the Administrator
+> of the National Aeronautics and Space Administration. No copyright is
+> claimed in the United States under Title 17, U.S. Code.
+>
+> Permission to freely use, copy, modify, and distribute this software and
+> its documentation without fee is hereby granted, provided that this
+> copyright notice and disclaimer of warranty appears in all copies.
+>
+> DISCLAIMER: THE SOFTWARE IS PROVIDED 'AS IS' WITHOUT ANY WARRANTY OF ANY
+> KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY, INCLUDING, BUT NOT LIMITED
+> TO, ANY WARRANTY THAT THE SOFTWARE WILL CONFORM TO SPECIFICATIONS, ANY
+> IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE,
+> AND FREEDOM FROM INFRINGEMENT, AND ANY WARRANTY THAT THE DOCUMENTATION
+> WILL CONFORM TO THE SOFTWARE, OR ANY WARRANTY THAT THE SOFTWARE WILL BE
+> ERROR FREE. IN NO EVENT SHALL NASA BE LIABLE FOR ANY DAMAGES, INCLUDING,
+> BUT NOT LIMITED TO, DIRECT, INDIRECT, SPECIAL OR CONSEQUENTIAL DAMAGES,
+> ARISING OUT OF, RESULTING FROM, OR IN ANY WAY CONNECTED WITH THIS
+> SOFTWARE, WHETHER OR NOT BASED UPON WARRANTY, CONTRACT, TORT, OR
+> OTHERWISE, WHETHER OR NOT INJURY WAS SUSTAINED BY PERSONS OR PROPERTY OR
+> OTHERWISE, AND WHETHER OR NOT LOSS WAS SUSTAINED FROM, OR AROSE OUT OF
+> THE RESULTS OF, OR USE OF, THE SOFTWARE OR SERVICES PROVIDED HEREUNDER.

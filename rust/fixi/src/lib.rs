@@ -26,7 +26,7 @@ mod xisf;
 pub use analysis::{star_metrics, zscale, StarMetrics, StarMetricsOptions, ZscaleOptions, ZscaleResult};
 pub use document::{is_xisf, Compliance, Document, Format, ParseOptions};
 pub use error::{Error, Warning};
-pub use hdu::{Hdu, HduKind};
+pub use hdu::{Compression, Hdu, HduKind};
 pub use header::{Header, Value};
 pub use image::{Image, ReadOptions};
 

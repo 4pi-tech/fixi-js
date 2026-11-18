@@ -35,3 +35,11 @@ All fixtures were copied from local source files under:
   `makeBlankI16FITS()` in `test/helpers/fits-builders.js`; regenerate with
   `node test/data/scripts/make-blank-i16.js` (`test/blank.test.js` fails if
   the committed file is stale).
+- `compressed/tiles/*.fz`: tile-compressed images written by `fpack`
+  (cfitsio 4.6), and in `compressed/tiles/src/` the uncompressed images they
+  were packed from (300x200 crops of `fits/WEO-M57-Ha-raw-crop.fits` as
+  int16, int16 with BLANK, float32, float32 with NaN and zeros, plus a small
+  int16 mask). Regenerate with `sh test/data/scripts/make-fpack-fixtures.sh`
+  (`brew install cfitsio` or `apt install libcfitsio-bin`); the script lists
+  the fpack flags behind every file. Quantized fixtures use the fixed
+  dithering seed 42 so they are reproducible.

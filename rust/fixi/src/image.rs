@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::document::Format;
 use crate::error::Warning;
+use crate::hdu::Compression;
 use crate::header::{Header, Value};
 
 /// Options for [`crate::Document::read_image`]. Empty for now; sections and
@@ -43,6 +44,11 @@ pub struct Image {
     pub properties: BTreeMap<String, Value>,
     /// Non-fatal anomalies met while decoding.
     pub warnings: Vec<Warning>,
+    /// Tile compression of the source HDU, if it was compressed.
+    pub compression: Option<Compression>,
+    /// Header of the compressed table the image came from (`header` is the
+    /// reconstructed image header).
+    pub compressed_header: Option<Header>,
 }
 
 /// Running min / max / NaN count over decoded pixels.

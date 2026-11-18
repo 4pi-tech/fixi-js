@@ -826,6 +826,8 @@ pub(crate) fn decode_image(
         header: Header::new(header, cards),
         properties: merged_properties(parsed, image),
         warnings: Vec::new(),
+        compression: None,
+        compressed_header: None,
     })
 }
 
@@ -897,6 +899,7 @@ pub(crate) fn logical_hdus(parsed: &ParsedXisf) -> Vec<Hdu> {
                 shape: vec![image.width(), image.height()],
                 data_offset: image.location_offset,
                 data_len: image.location_size,
+                compression: None,
             });
         }
     }

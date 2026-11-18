@@ -92,6 +92,49 @@ fn mutated_fits_fixtures_never_panic() {
     }
 }
 
+#[test]
+fn mutated_compressed_fixtures_never_panic() {
+    // Cuts at random offsets, flipped bits in the heap and headers.
+    let fixtures = [
+        "compressed/tiles/int16.rice.fits.fz",
+        "compressed/tiles/int16.gzip2.fits.fz",
+        "compressed/tiles/int16.none.fits.fz",
+        "compressed/tiles/int16.tiles2d.rice.fits.fz",
+        "compressed/tiles/float.q4.d2.fits.fz",
+        "compressed/tiles/float.lossless.fits.fz",
+        "compressed/tiles/mask.plio.fits.fz",
+    ];
+    for (i, rel) in fixtures.iter().enumerate() {
+        mutate_and_exercise(0x2545_F491_4F6C_DD1D + i as u64, &fixture(rel), 60);
+    }
+}
+
+#[test]
+fn every_compressed_fixture_decodes() {
+    let dir = format!("{}/../../test/data/compressed/tiles", env!("CARGO_MANIFEST_DIR"));
+    let mut decoded = 0;
+    for entry in std::fs::read_dir(&dir).expect("tiles dir") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("fz") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let doc = Document::from_bytes(std::fs::read(&path).unwrap(), &ParseOptions::default())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let hdu = &doc.hdus()[1];
+        assert_eq!(hdu.kind, crate::HduKind::CompressedImage, "{name}");
+        match doc.read_image(1, &ReadOptions::default()) {
+            Ok(image) => {
+                assert_eq!(image.data.len(), image.shape.iter().product::<usize>(), "{name}");
+                decoded += 1;
+            }
+            Err(crate::Error::Unsupported { .. }) if name.contains("hcomp") || name.contains("plio") => {}
+            Err(e) => panic!("{name}: {e}"),
+        }
+    }
+    assert!(decoded >= 13, "{decoded} compressed fixtures decoded");
+}
+
 #[cfg(feature = "xisf")]
 #[test]
 fn mutated_xisf_header_never_panics() {

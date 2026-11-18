@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.10.0
+
+Tile-compressed FITS images, phase A (spec 1).
+
+- `BINTABLE` HDUs with `ZIMAGE = T` (fpack, `*.fits.fz`) are images:
+  `HduKind::CompressedImage`, summary `kind: "compressed-image"` with
+  `ZBITPIX` / `ZNAXISn` as `bitpix` / `axes` and a new `compression`
+  entry `{ type, tile, quantize }`. `read_image` / `extractHDU` decode them;
+  the JS9 adapter selects them by default and never bins them as a table.
+- Codecs: `RICE_1` (translated from cfitsio, see README "Third-party code"),
+  `GZIP_1`, `GZIP_2`, `NOCOMPRESS`; `GZIP_COMPRESSED_DATA` and
+  `UNCOMPRESSED_DATA` fallback tiles; any tile shape, edge tiles included.
+- Quantized floats: `NO_DITHER`, `SUBTRACTIVE_DITHER_1`,
+  `SUBTRACTIVE_DITHER_2` (exact zeros coded -2147483646, as in cfitsio and
+  the standard; spec 1 had -2147483647, which is the null value), `ZBLANK`
+  nulls (column or keyword), per-tile `ZSCALE` / `ZZERO`. Unquantizing uses
+  a fused multiply-add: when fpack shifts `ZZERO` to ~1e10 (images with
+  nulls) the result otherwise depends on rounding twice.
+- The image header is reconstructed as cfitsio presents it (`ZBITPIX` ->
+  `BITPIX`, ..., compression and table keywords removed); the table header
+  is kept as `compressedHeader` in the image metadata. `BZERO` / `BSCALE` /
+  `BLANK` apply after decompression.
+- New `fits/heap.rs`: binary-table layout and bounds-checked `P` / `Q`
+  variable-length array descriptors (reused by spec 5).
+- `HCOMPRESS_1` and `PLIO_1` HDUs are listed but `read_image` returns
+  `Error::Unsupported` (phase B).
+- Tests: Rice / dithering / heap / unshuffle unit tests; 15 fpack fixtures
+  (`test/data/scripts/make-fpack-fixtures.sh`); cfitsio cross-check now
+  covers them (24 image HDUs bit-identical); fuzz-style mutation of the
+  compressed fixtures; `test/compressed.test.js` through the public API.
+- Decode time in Node (Apple M-series): 82 MB int16 `RICE_1` in ~300 ms;
+  84 MB quantized float32 (`SUBTRACTIVE_DITHER_2`, nulls) in ~350 ms.
+
 ## 0.9.0
 
 Pure Rust library crate and a thin, handle-based WASM binding (spec 6).

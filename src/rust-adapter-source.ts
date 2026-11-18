@@ -188,7 +188,18 @@ namespace FixiRustAdapterSource {
         extname: hdu.extname === null || hdu.extname === undefined ? null : String(hdu.extname),
         dataOffset: Number(hdu.dataOffset || 0),
         dataLength: Number(hdu.dataLength || 0),
-        cardCount: Number(hdu.cardCount || 0)
+        cardCount: Number(hdu.cardCount || 0),
+        ...(hdu.compression
+          ? {
+              compression: {
+                type: String(hdu.compression.type),
+                tile: Array.isArray(hdu.compression.tile) ? hdu.compression.tile.map((t: any) => Number(t)) : [],
+                quantize: hdu.compression.quantize === null || hdu.compression.quantize === undefined
+                  ? null
+                  : String(hdu.compression.quantize)
+              }
+            }
+          : {})
       }))
     };
   }

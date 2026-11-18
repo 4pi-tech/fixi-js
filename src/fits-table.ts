@@ -240,10 +240,11 @@ namespace FixiFitsTable {
       const xtension = toUpperTrim(head.XTENSION);
       const extnameRaw = head.EXTNAME;
       const extname = extnameRaw === undefined || extnameRaw === null ? null : String(extnameRaw).trim();
+      // Tile-compressed images (fpack) are BINTABLEs with ZIMAGE = T.
+      const isCompressedImage = xtension === "BINTABLE" && head.ZIMAGE === true;
       const isImage =
-        !!VALID_IMAGE_BITPIX[bitpix as any] &&
-        naxisCount > 0 &&
-        (index === 0 || xtension === "IMAGE");
+        isCompressedImage ||
+        (!!VALID_IMAGE_BITPIX[bitpix as any] && naxisCount > 0 && (index === 0 || xtension === "IMAGE"));
 
       hdus.push({
         index,
@@ -256,7 +257,8 @@ namespace FixiFitsTable {
         axis,
         extname,
         xtension: xtension || null,
-        isImage
+        isImage,
+        isCompressedImage
       });
 
       offset = nextOffset;
@@ -271,7 +273,7 @@ namespace FixiFitsTable {
   }
 
   export function isTableHdu(hdu: FixiParsedHdu): boolean {
-    if (!hdu) {
+    if (!hdu || hdu.isCompressedImage) {
       return false;
     }
     return !!TABLE_XTENSIONS[toUpperTrim(hdu.xtension)];
