@@ -157,9 +157,32 @@ namespace FixiRustAdapterHdu {
       header: normalizeHeader(meta.header),
       cards: Array.isArray(meta.cards) ? meta.cards.map((card: any) => String(card)) : [],
       image: extracted.image,
-      dmin: Number(meta.dmin),
-      dmax: Number(meta.dmax)
+      dmin: toNumberOrNaN(meta.dmin),
+      dmax: toNumberOrNaN(meta.dmax),
+      blankCount: Number(meta.blankCount) || 0,
+      nanCount: Number(meta.nanCount) || 0,
+      warnings: normalizeWarnings(meta.warnings)
     };
+  }
+
+  // JSON has no NaN: the Rust side writes null for "no finite value".
+  // Number(null) would be 0, which is a real pixel value.
+  function toNumberOrNaN(value: any): number {
+    if (value === null || value === undefined) {
+      return Number.NaN;
+    }
+    const n = Number(value);
+    return Number.isFinite(n) ? n : Number.NaN;
+  }
+
+  function normalizeWarnings(input: any): FixiWarning[] {
+    if (!Array.isArray(input)) {
+      return [];
+    }
+    return input.map((warning: any) => ({
+      code: String(warning && warning.code),
+      message: String(warning && warning.message)
+    }));
   }
 
   function buildJS9Hdu(cache: FixiCacheEntry, image: FixiImageResult, options: FixiRequestOptions): any {
@@ -193,6 +216,9 @@ namespace FixiRustAdapterHdu {
       data: imageData,
       dmin: image.dmin,
       dmax: image.dmax,
+      blankCount: image.blankCount,
+      nanCount: image.nanCount,
+      warnings: image.warnings,
       head: header,
       card: image.cards,
       ncard: image.cards.length,

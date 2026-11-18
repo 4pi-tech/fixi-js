@@ -46,8 +46,21 @@ interface FixiImageResult {
   header: Record<string, any>;
   cards: string[];
   image: number[] | Float32Array;
+  /** Minimum over finite pixels; NaN when the image has no finite pixel. */
   dmin: number;
+  /** Maximum over finite pixels; NaN when the image has no finite pixel. */
   dmax: number;
+  /** Pixels turned into NaN because they matched the BLANK keyword. */
+  blankCount: number;
+  /** All NaN pixels in `image`, including those counted in `blankCount`. */
+  nanCount: number;
+  /** Non-fatal anomalies met while decoding. */
+  warnings: FixiWarning[];
+}
+
+interface FixiWarning {
+  code: string;
+  message: string;
 }
 
 interface FixiParsedHdu {

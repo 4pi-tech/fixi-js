@@ -45,6 +45,8 @@
 
 use std::cmp::Ordering;
 
+use crate::{warnings_to_json, Warning};
+
 const FWHM_SIGMA: f64 = 2.354_820_045_030_949_4; // 2 * sqrt(2 * ln(2))
 const MAD_TO_SIGMA: f64 = 1.482_602_218_505_602; // 1 / Phi^-1(0.75)
 
@@ -89,7 +91,13 @@ pub(crate) struct StarMetrics {
     pub(crate) noise: f64,
     pub(crate) threshold: f64,
     pub(crate) stars: Vec<Star>,
+    /// Candidates dropped because a NaN pixel fell inside their aperture.
+    pub(crate) rejected_nan: usize,
+    pub(crate) warnings: Vec<Warning>,
 }
+
+/// Below this many finite pixels there is nothing to measure.
+const MIN_FINITE_PIXELS: usize = 16;
 
 pub(crate) fn compute_star_metrics(
     image: &[f32],
@@ -106,6 +114,26 @@ pub(crate) fn compute_star_metrics(
             width * height,
             image.len()
         ));
+    }
+
+    let finite_pixels = image.iter().filter(|v| v.is_finite()).count();
+    if finite_pixels < MIN_FINITE_PIXELS {
+        return Ok(StarMetrics {
+            background: f64::NAN,
+            noise: f64::NAN,
+            threshold: f64::NAN,
+            stars: Vec::new(),
+            rejected_nan: 0,
+            warnings: vec![Warning::new(
+                "too_few_finite_pixels",
+                format!(
+                    "photometry: only {} finite pixels out of {}, need at least {}",
+                    finite_pixels,
+                    image.len(),
+                    MIN_FINITE_PIXELS
+                ),
+            )],
+        });
     }
 
     // 1. Local background, subtracted. NaNs stay NaN.
@@ -155,6 +183,7 @@ pub(crate) fn compute_star_metrics(
     let labels = label_above_threshold(&significance, width, height, opts.sigma_threshold as f32);
 
     let mut stars = Vec::<Star>::new();
+    let mut rejected_nan = 0usize;
     for component in collect_components(&labels, &clean, width, height) {
         if component.pixels.len() < opts.min_size || component.pixels.len() > opts.max_size {
             continue;
@@ -165,7 +194,17 @@ pub(crate) fn compute_star_metrics(
         if !(component.peak > 0.0) {
             continue;
         }
-        if let Some(mut star) = measure_component(&component, &clean, width, height, 0.0, opts.max_radius) {
+        let measured = match measure_component(&component, &clean, width, height, 0.0, opts.max_radius) {
+            Measurement::Star(star) => Some(star),
+            Measurement::NanInAperture => {
+                // Never interpolate over undefined pixels: the HFR and
+                // moments of a star with a hole in it are not its own.
+                rejected_nan += 1;
+                None
+            }
+            Measurement::Rejected => None,
+        };
+        if let Some(mut star) = measured {
             // A PSF narrower than this is a cosmic ray or a hot-pixel cluster
             // that survived the median, not a star.
             if !(star.fwhm >= MIN_FWHM) || !(star.hfr > 0.0) {
@@ -195,7 +234,35 @@ pub(crate) fn compute_star_metrics(
         noise,
         threshold,
         stars,
+        rejected_nan,
+        warnings: Vec::new(),
     })
+}
+
+enum Measurement {
+    Star(Star),
+    /// A NaN pixel lies inside the measurement aperture.
+    NanInAperture,
+    Rejected,
+}
+
+/// Whether any pixel within `radius` of (cx, cy) is not finite.
+fn has_non_finite_within(image: &[f32], width: usize, height: usize, cx: f64, cy: f64, radius: f64) -> bool {
+    let xs = (cx - radius).floor().max(0.0) as usize;
+    let ys = (cy - radius).floor().max(0.0) as usize;
+    let xe = ((cx + radius).ceil().max(0.0) as usize).min(width - 1);
+    let ye = ((cy + radius).ceil().max(0.0) as usize).min(height - 1);
+    let r2 = radius * radius;
+    for y in ys..=ye {
+        let dy = y as f64 - cy;
+        for x in xs..=xe {
+            let dx = x as f64 - cx;
+            if dx * dx + dy * dy <= r2 && !image[y * width + x].is_finite() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Background mesh cell size in pixels (target; cells are evenly split).
@@ -686,7 +753,7 @@ fn measure_component(
     height: usize,
     background: f64,
     max_radius: f64,
-) -> Option<Star> {
+) -> Measurement {
     // Bounding box, then refine centroid using flux-weighted moments
     // over a small box around the brightest pixel.
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (usize::MAX, usize::MAX, 0usize, 0usize);
@@ -719,6 +786,10 @@ fn measure_component(
     let ys = (peak_y - r_box).max(0) as usize;
     let ye = (peak_y + r_box).min(height as i64 - 1) as usize;
 
+    if has_non_finite_within(image, width, height, peak_x as f64, peak_y as f64, max_radius) {
+        return Measurement::NanInAperture;
+    }
+
     // Flux-weighted centroid using a circular aperture (max_radius) around
     // the peak, with bg subtraction; clamp negative residuals to 0.
     let mut sw = 0.0f64;
@@ -748,10 +819,14 @@ fn measure_component(
         }
     }
     if sw <= 0.0 {
-        return None;
+        return Measurement::Rejected;
     }
     let cx = sx / sw;
     let cy = sy / sw;
+    // HFR and moments are taken around the centroid, not the peak.
+    if has_non_finite_within(image, width, height, cx, cy, max_radius) {
+        return Measurement::NanInAperture;
+    }
 
     let hfr = compute_hfr(image, width, height, cx, cy, background, max_radius);
 
@@ -824,7 +899,7 @@ fn measure_component(
         sw2 = next;
     }
     if !(mxx.is_finite() && myy.is_finite()) || mxx <= 0.0 || myy <= 0.0 {
-        return None;
+        return Measurement::Rejected;
     }
     let sigma_x = mxx.max(0.0).sqrt();
     let sigma_y = myy.max(0.0).sqrt();
@@ -847,7 +922,7 @@ fn measure_component(
         0.0
     };
 
-    Some(Star {
+    Measurement::Star(Star {
         x: cx,
         y: cy,
         peak: peak_val as f64,
@@ -990,6 +1065,8 @@ pub(crate) fn metrics_to_json(metrics: &StarMetrics, max_returned: usize) -> Str
         finite(ecc_med),
         finite(ecc_mean)
     ));
+    out.push_str(&format!("\"rejectedNaN\":{},", metrics.rejected_nan));
+    out.push_str(&format!("\"warnings\":{},", warnings_to_json(&metrics.warnings)));
     out.push_str(&format!("\"returned\":{},", limit));
     out.push_str("\"stars\":[");
     for (i, star) in metrics.stars.iter().take(limit).enumerate() {
@@ -1418,5 +1495,117 @@ mod tests {
         assert!(json.contains("\"hfr\""));
         assert!(json.contains("\"fwhm\""));
         assert!(json.contains("\"algorithm\":\"fixi-photometry-v2\""));
+    }
+}
+
+#[cfg(test)]
+mod nan_tests {
+    use super::*;
+
+    /// 20 noiseless Gaussian stars on a flat pedestal, on a 4 x 5 grid.
+    fn twenty_star_field() -> (Vec<f32>, usize, usize, Vec<(f64, f64)>) {
+        let (width, height) = (320usize, 256usize);
+        let mut image = vec![500.0f32; width * height];
+        let mut centres = Vec::new();
+        for j in 0..4 {
+            for i in 0..5 {
+                let cx = 40.0 + 56.0 * i as f64 + 0.3;
+                let cy = 40.0 + 56.0 * j as f64 + 0.6;
+                let peak = 2000.0 + 150.0 * (j * 5 + i) as f64;
+                let r = 8i64;
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        let x = cx as i64 + dx;
+                        let y = cy as i64 + dy;
+                        let (ddx, ddy) = (x as f64 - cx, y as f64 - cy);
+                        image[y as usize * width + x as usize] +=
+                            (peak * (-(ddx * ddx + ddy * ddy) / (2.0 * 1.8 * 1.8)).exp()) as f32;
+                    }
+                }
+                centres.push((cx, cy));
+            }
+        }
+        (image, width, height, centres)
+    }
+
+    fn opts() -> StarMetricsOptions {
+        StarMetricsOptions {
+            max_radius: 8.0,
+            ..Default::default()
+        }
+    }
+
+    fn sorted_by_position(mut stars: Vec<Star>) -> Vec<Star> {
+        stars.sort_by(|a, b| (a.y, a.x).partial_cmp(&(b.y, b.x)).unwrap_or(Ordering::Equal));
+        stars
+    }
+
+    #[test]
+    fn nan_block_far_from_stars_changes_nothing() {
+        let (image, width, height, _) = twenty_star_field();
+        let reference = compute_star_metrics(&image, width, height, opts()).expect("metrics");
+        assert_eq!(reference.stars.len(), 20);
+
+        // A 30 x 30 hole between the star rows and columns.
+        let mut holed = image.clone();
+        for y in 56..86 {
+            for x in 52..82 {
+                holed[y * width + x] = f32::NAN;
+            }
+        }
+        let metrics = compute_star_metrics(&holed, width, height, opts()).expect("metrics");
+        assert_eq!(metrics.rejected_nan, 0);
+
+        let a = sorted_by_position(reference.stars);
+        let b = sorted_by_position(metrics.stars);
+        assert_eq!(a.len(), b.len());
+        for (s, t) in a.iter().zip(b.iter()) {
+            for (u, v) in [(s.x, t.x), (s.y, t.y), (s.flux, t.flux), (s.hfr, t.hfr), (s.fwhm, t.fwhm), (s.peak, t.peak)] {
+                assert!((u - v).abs() <= 1e-6, "star at ({:.2}, {:.2}): {u} vs {v}", s.x, s.y);
+            }
+        }
+    }
+
+    #[test]
+    fn star_with_nan_at_its_centre_is_rejected() {
+        let (mut image, width, height, centres) = twenty_star_field();
+        let reference = compute_star_metrics(&image, width, height, opts()).expect("metrics");
+
+        let (cx, cy) = centres[7];
+        image[cy.round() as usize * width + cx.round() as usize] = f32::NAN;
+        let metrics = compute_star_metrics(&image, width, height, opts()).expect("metrics");
+
+        assert_eq!(metrics.rejected_nan, 1);
+        assert_eq!(metrics.stars.len(), 19);
+        assert!(metrics.stars.iter().all(|s| (s.x - cx).abs() > 5.0 || (s.y - cy).abs() > 5.0));
+
+        let others: Vec<Star> = reference
+            .stars
+            .into_iter()
+            .filter(|s| (s.x - cx).abs() > 5.0 || (s.y - cy).abs() > 5.0)
+            .collect();
+        let a = sorted_by_position(others);
+        let b = sorted_by_position(metrics.stars.clone());
+        for (s, t) in a.iter().zip(b.iter()) {
+            assert!((s.x - t.x).abs() <= 1e-6 && (s.y - t.y).abs() <= 1e-6);
+            assert!((s.hfr - t.hfr).abs() <= 1e-6 && (s.fwhm - t.fwhm).abs() <= 1e-6);
+        }
+
+        let json = metrics_to_json(&metrics, 100);
+        assert!(json.contains("\"rejectedNaN\":1"), "{json}");
+    }
+
+    #[test]
+    fn all_nan_image_returns_empty_result_with_a_warning() {
+        let image = vec![f32::NAN; 64 * 64];
+        let metrics = compute_star_metrics(&image, 64, 64, StarMetricsOptions::default()).expect("no error");
+        assert!(metrics.stars.is_empty());
+        assert_eq!(metrics.warnings.len(), 1);
+        assert_eq!(metrics.warnings[0].code, "too_few_finite_pixels");
+        let json = metrics_to_json(&metrics, 100);
+        assert!(json.contains("\"count\":0"));
+        assert!(json.contains("\"background\":null"));
+        assert!(json.contains("\"code\":\"too_few_finite_pixels\""));
+        assert!(!json.contains(":NaN") && !json.contains(":inf"), "{json}");
     }
 }

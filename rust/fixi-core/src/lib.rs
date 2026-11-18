@@ -35,6 +35,64 @@ pub(crate) struct ParsedHdu {
     pub(crate) is_image: bool,
 }
 
+/// A non-fatal anomaly met while decoding. Carried by the result, never
+/// logged and never silently dropped.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Warning {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+}
+
+impl Warning {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// JSON number for an f64; JSON has no NaN or Infinity, so those become null.
+pub(crate) fn json_f64(value: f64) -> String {
+    if value.is_finite() {
+        value.to_string()
+    } else {
+        "null".to_string()
+    }
+}
+
+pub(crate) fn json_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub(crate) fn warnings_to_json(warnings: &[Warning]) -> String {
+    let mut out = String::from("[");
+    for (i, warning) in warnings.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"code\":\"{}\",\"message\":\"{}\"}}",
+            json_escape(warning.code),
+            json_escape(&warning.message)
+        ));
+    }
+    out.push(']');
+    out
+}
+
 #[derive(Debug)]
 pub(crate) struct DecodedImage {
     pub(crate) meta_json: String,
@@ -145,7 +203,7 @@ pub extern "C" fn fixi_extract_image(
         return set_error(format!("HDU {} is not an image extension", hdu.index));
     }
 
-    match fits::decode_image_hdu(bytes, hdu) {
+    match fits::decode_image_hdu(bytes, hdu, strict != 0) {
         Ok(decoded) => {
             set_last_json(decoded.meta_json.into_bytes());
             set_last_image(decoded.image);
@@ -387,7 +445,7 @@ mod tests {
     fn decode_image_works() {
         let fits = make_simple_fits_i16();
         let hdus = fits::parse_hdus(&fits, true).expect("summary parse should succeed");
-        let decoded = fits::decode_image_hdu(&fits, &hdus[0]).expect("image decode should succeed");
+        let decoded = fits::decode_image_hdu(&fits, &hdus[0], true).expect("image decode should succeed");
         assert!(decoded.meta_json.contains("\"bitpix\":-32"));
         assert_eq!(decoded.image.len(), 4);
         assert!((decoded.image[0] - 1.0).abs() < f32::EPSILON);

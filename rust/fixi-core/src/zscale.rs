@@ -228,3 +228,45 @@ fn estimate_slope_with_clipping(sorted: &[f64]) -> f64 {
         0.0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// NaN samples are dropped, so an image that is half NaN gives the same
+    /// range as its finite half alone. The sample budget covers every pixel,
+    /// so both runs see exactly the same finite values.
+    #[test]
+    fn half_nan_image_matches_its_finite_half() {
+        let (width, height) = (64usize, 64usize);
+        let value = |x: usize, y: usize| ((x * 7 + y * 13) % 97) as f64 + 0.25 * x as f64;
+
+        let mut mixed = Vec::with_capacity(width * height);
+        let mut finite_half = Vec::with_capacity(width * height / 2);
+        for y in 0..height {
+            for x in 0..width {
+                if x % 2 == 0 {
+                    mixed.push(f64::NAN);
+                } else {
+                    mixed.push(value(x, y));
+                    finite_half.push(value(x, y));
+                }
+            }
+        }
+
+        let all = width * height;
+        let (z1a, z2a, na) = compute_zscale_range(&mixed, width, height, 0.25, all, width).unwrap();
+        let (z1b, z2b, nb) =
+            compute_zscale_range(&finite_half, width / 2, height, 0.25, all, width / 2).unwrap();
+        assert_eq!(na, nb);
+        assert_eq!(na, all / 2);
+        assert!(z1a.is_finite() && z2a.is_finite());
+        assert_eq!((z1a, z2a), (z1b, z2b));
+    }
+
+    #[test]
+    fn all_nan_image_gives_a_finite_empty_range() {
+        let data = vec![f64::NAN; 100];
+        assert_eq!(compute_zscale_range(&data, 10, 10, 0.25, 600, 120).unwrap(), (0.0, 0.0, 0));
+    }
+}

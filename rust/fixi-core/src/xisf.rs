@@ -4,7 +4,7 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 
 use crate::compression;
-use crate::{DecodedImage, HeaderValue, API_VERSION, VALID_BITPIX};
+use crate::{json_f64, DecodedImage, HeaderValue, API_VERSION, VALID_BITPIX};
 
 pub(crate) const XISF_SIGNATURE: &[u8; 8] = b"XISF0100";
 pub(crate) const XISF_HEADER_PREAMBLE: usize = 16;
@@ -756,6 +756,7 @@ pub(crate) fn decode_image(
     let mut image_data: Vec<f32> = Vec::with_capacity(plane_pixels);
     let mut dmin = f64::INFINITY;
     let mut dmax = f64::NEG_INFINITY;
+    let mut nan_count = 0usize;
 
     for i in 0..plane_pixels {
         let byte_offset = if interleaved {
@@ -766,18 +767,27 @@ pub(crate) fn decode_image(
         };
         let chunk = &pixel_bytes[byte_offset..byte_offset + bps];
         let value = decode_xisf_scalar(&info, chunk, little_endian)?;
-        if value < dmin {
-            dmin = value;
+        let stored = value as f32;
+        if stored.is_nan() {
+            nan_count += 1;
+        } else if value.is_finite() {
+            if value < dmin {
+                dmin = value;
+            }
+            if value > dmax {
+                dmax = value;
+            }
         }
-        if value > dmax {
-            dmax = value;
-        }
-        image_data.push(value as f32);
+        image_data.push(stored);
     }
 
     if plane_pixels == 0 {
         dmin = 0.0;
         dmax = 0.0;
+    } else if dmin > dmax {
+        // No finite pixel at all.
+        dmin = f64::NAN;
+        dmax = f64::NAN;
     }
 
     let extname = channel_label(&image.color_space, channels, channel_index);
@@ -831,7 +841,15 @@ pub(crate) fn decode_image(
     meta_json.push_str("\"bitpix\":-32,");
     meta_json.push_str("\"naxis\":2,");
     meta_json.push_str(&format!("\"axes\":[{},{}],", width, height));
-    meta_json.push_str(&format!("\"dmin\":{},\"dmax\":{},", dmin, dmax));
+    // XISF has no BLANK concept: a BLANK FITSKeyword describes an original
+    // FITS file, not this sample encoding, so it is never applied here.
+    meta_json.push_str(&format!(
+        "\"dmin\":{},\"dmax\":{},",
+        json_f64(dmin),
+        json_f64(dmax)
+    ));
+    meta_json.push_str(&format!("\"blankCount\":0,\"nanCount\":{},", nan_count));
+    meta_json.push_str("\"warnings\":[],");
     meta_json.push_str("\"header\":");
     meta_json.push_str(&header_to_json(&header));
     meta_json.push_str(",\"cards\":[");

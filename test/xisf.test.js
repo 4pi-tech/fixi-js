@@ -37,6 +37,9 @@ async function run() {
   assert.equal(hdu.naxis, 2, "XISF HDU should be 2D");
   assert.ok(hdu.image instanceof Float32Array || ArrayBuffer.isView(hdu.image), "image should be a typed array");
   assert.equal(hdu.image.length, hdu.axis[1] * hdu.axis[2], "image length should match axis product");
+  assert.equal(hdu.blankCount, 0, "XISF never applies BLANK");
+  assert.equal(typeof hdu.nanCount, "number", "XISF results carry nanCount");
+  assert.deepEqual(hdu.warnings, [], "XISF results carry warnings");
 
   const head = hdu.head || {};
   assert.equal(head.NAXIS, 2, "head.NAXIS should be 2");

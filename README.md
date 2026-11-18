@@ -16,6 +16,11 @@ for JS9 integration.
 - TypeScript runtime and JS9 adapter layer are implemented in `src/*.ts`.
 - JS9 compatibility helpers (`configureForJS9`, options normalization, strict checks)
   are provided by `Fixi`.
+- Integer FITS pixels equal to `BLANK` are decoded as `NaN` (compared on the
+  raw stored value, before `BZERO`/`BSCALE`). Every image result carries
+  `blankCount`, `nanCount` and `warnings`; `dmin`/`dmax` are taken over finite
+  pixels only and are `NaN` when there is none. NaN pixels are ignored by
+  zscale and by star detection.
 - gzip FITS payloads are decoded directly in `fixi-js`.
 - bzip2 FITS payloads support:
   - registered decoders via `Fixi.registerCompressionDecoder("bzip2", fn)` (browser/Node)
@@ -65,6 +70,8 @@ const metrics = await Fixi.computeStarMetrics(imageFloat32, width, height, {
 // metrics.count, metrics.background, metrics.noise, metrics.threshold
 // metrics.hfr / metrics.fwhm / metrics.eccentricity: { median, mean, stddev }
 // metrics.stars[]: { x, y, peak, flux, hfr, fwhm, sigmaX, sigmaY, eccentricity }
+// metrics.rejectedNaN: candidates dropped for a NaN pixel inside their aperture
+// metrics.warnings[]: { code, message }, e.g. too_few_finite_pixels
 ```
 
 Algorithm: median + MAD background, threshold = bg + sigma * 1.4826 * MAD,

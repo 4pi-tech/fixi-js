@@ -92,6 +92,42 @@ function makeSyntheticImageFITS(width, height) {
   return Buffer.concat([imageHeader, imageDataPadded]);
 }
 
+// Pixel indexes set to BLANK in makeBlankI16FITS(), all far from the star.
+const BLANK_I16_INDEXES = [0, 5 * 64 + 7, 20 * 64 + 50, 63 * 64 + 63];
+
+// 64x64 BITPIX = 16 image with BLANK = -32768: a pedestal of 1000, a ramp so
+// that zscale has something to fit, one Gaussian star at (40.3, 24.6) with
+// sigma 1.8 px, and BLANK_I16_INDEXES set to the BLANK value.
+function makeBlankI16FITS() {
+  const width = 64;
+  const height = 64;
+  const header = buildHeader([
+    fitLogicalCard("SIMPLE", true),
+    fitIntCard("BITPIX", 16),
+    fitIntCard("NAXIS", 2),
+    fitIntCard("NAXIS1", width),
+    fitIntCard("NAXIS2", height),
+    fitIntCard("BLANK", -32768),
+    fitStringCard("OBJECT", "fixi BLANK fixture")
+  ]);
+
+  const data = Buffer.alloc(width * height * 2);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const dx = x - 40.3;
+      const dy = y - 24.6;
+      const star = 3000 * Math.exp(-(dx * dx + dy * dy) / (2 * 1.8 * 1.8));
+      const value = Math.round(1000 + ((x * 7 + y * 13) % 17) + star);
+      data.writeInt16BE(value, (y * width + x) * 2);
+    }
+  }
+  for (const index of BLANK_I16_INDEXES) {
+    data.writeInt16BE(-32768, index * 2);
+  }
+  const padded = Buffer.concat([data, Buffer.alloc((2880 - (data.length % 2880)) % 2880)]);
+  return Buffer.concat([header, padded]);
+}
+
 function sumInt32Array(values) {
   let total = 0;
   for (let i = 0; i < values.length; i += 1) {
@@ -123,6 +159,8 @@ function makeSimpleWcsHeaderText() {
 }
 
 module.exports = {
+  BLANK_I16_INDEXES,
+  makeBlankI16FITS,
   makeSimpleWcsHeaderText,
   makeSyntheticImageFITS,
   makeSyntheticTableFITS,
