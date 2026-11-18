@@ -69,9 +69,9 @@ dependencies = [
 
 [[package]]
 name = "fitsio"
-version = "0.21.9"
+version = "0.21.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a37418b8a2e67655b4717287f3c170945ca5f453355a02274250b69400148f4"
+checksum = "9b2a7b7eee7f284a95437774d1152e04706f690d549687004ab7ae73cc776d08"
 dependencies = [
  "fitsio-sys",
  "libc",
