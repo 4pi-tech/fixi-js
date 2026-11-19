@@ -82,7 +82,58 @@ thread_local! {
     static DOCS: RefCell<Table<Document>> = const { RefCell::new(Table::new()) };
     static IMAGES: RefCell<Table<Image>> = const { RefCell::new(Table::new()) };
     static BUFS: RefCell<Table<Vec<u8>>> = const { RefCell::new(Table::new()) };
+    static BLOBS: RefCell<Table<Blob>> = const { RefCell::new(Table::new()) };
 }
+
+/// A result with JSON metadata and a binary payload (a table column, a
+/// binned image).
+struct Blob {
+    meta: Vec<u8>,
+    data: Vec<u8>,
+}
+
+fn new_blob(meta: &Json, data: Vec<u8>) -> i32 {
+    let meta = meta.to_string().into_bytes();
+    BLOBS.with(|t| t.borrow_mut().insert(Blob { meta, data }))
+}
+
+/// A blob's metadata, as a JSON buffer.
+#[no_mangle]
+pub extern "C" fn fixi_blob_meta(blob: i32) -> i32 {
+    match BLOBS.with(|t| t.borrow().get(blob).map(|b| b.meta.clone())) {
+        Some(meta) => new_buf(meta),
+        None => ERR_INVALID_HANDLE,
+    }
+}
+
+/// Pointer to a blob's payload (unaligned: copy it out byte-wise); null
+/// for an invalid or empty blob.
+#[no_mangle]
+pub extern "C" fn fixi_blob_data_ptr(blob: i32) -> *const u8 {
+    BLOBS.with(|t| {
+        t.borrow()
+            .get(blob)
+            .filter(|b| !b.data.is_empty())
+            .map_or(std::ptr::null(), |b| b.data.as_ptr())
+    })
+}
+
+/// Size of a blob's payload in bytes; 0 for an invalid handle.
+#[no_mangle]
+pub extern "C" fn fixi_blob_data_bytes(blob: i32) -> usize {
+    BLOBS.with(|t| t.borrow().get(blob).map_or(0, |b| b.data.len()))
+}
+
+/// Frees a blob.
+#[no_mangle]
+pub extern "C" fn fixi_blob_free(blob: i32) -> i32 {
+    match BLOBS.with(|t| t.borrow_mut().remove(blob)) {
+        Some(_) => 0,
+        None => ERR_INVALID_HANDLE,
+    }
+}
+
+mod tables;
 
 fn new_buf(bytes: Vec<u8>) -> i32 {
     BUFS.with(|t| t.borrow_mut().insert(bytes))
@@ -232,7 +283,9 @@ pub extern "C" fn fixi_doc_read_image(
         let raw = unsafe { std::slice::from_raw_parts(opts_ptr, opts_len) };
         match read_options(raw) {
             Ok(parsed) => request = parsed,
-            Err(message) => return fail(err_out, ERR_INVALID_ARGUMENT, "invalid_argument", message),
+            Err(message) => {
+                return fail(err_out, ERR_INVALID_ARGUMENT, "invalid_argument", message)
+            }
         }
     }
     let result = DOCS.with(|t| {
@@ -333,7 +386,11 @@ pub extern "C" fn fixi_img_meta(img: i32) -> i32 {
 /// `fixi_img_free` or the next memory growth.
 #[no_mangle]
 pub extern "C" fn fixi_img_data_ptr(img: i32) -> *const u8 {
-    IMAGES.with(|t| t.borrow().get(img).map_or(std::ptr::null(), |i| data_ptr(&i.data)))
+    IMAGES.with(|t| {
+        t.borrow()
+            .get(img)
+            .map_or(std::ptr::null(), |i| data_ptr(&i.data))
+    })
 }
 
 fn data_ptr(data: &PixelData) -> *const u8 {
@@ -686,9 +743,10 @@ fn image_json(image: &Image) -> Json {
     out.insert("nanCount".into(), json!(image.nan_count));
     out.insert("warnings".into(), warnings_json(&image.warnings));
     if image.output == OutputType::Native {
-        let scaling = image.scaling.map_or(Json::Null, |s| {
-            json!({ "bzero": num(s.bzero), "bscale": num(s.bscale), "blank": s.blank })
-        });
+        let scaling = image.scaling.map_or(
+            Json::Null,
+            |s| json!({ "bzero": num(s.bzero), "bscale": num(s.bscale), "blank": s.blank }),
+        );
         out.insert("scaling".into(), scaling);
     }
     out.insert("header".into(), header_json(&image.header));

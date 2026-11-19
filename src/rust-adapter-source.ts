@@ -235,7 +235,6 @@ namespace FixiRustAdapterSource {
       throw error;
     }
     const isXisf = isXisfBytes(decoded.bytes);
-    const parsedHdus = isXisf ? [] : FixiFitsTable.parseFitsHdus(decoded.bytes);
     const vfile = FixiRustAdapterVfs.registerSourceFile(source, decoded.bytes);
 
     return {
@@ -243,7 +242,6 @@ namespace FixiRustAdapterSource {
       sourceName: FixiRustAdapterShared.sourceName(source),
       bytes: decoded.bytes,
       summary: normalizeSummary(summaryRaw),
-      parsedHdus,
       compression: decoded.compression,
       vfile,
       documents: strict ? { strict: document } : { compat: document }

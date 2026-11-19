@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.15.0
+
+Binary and ASCII tables in Rust (spec 5). The TypeScript table parser and
+its `new Function` filter compiler are gone; `src/fits-table.ts` is down to
+59 lines that call the WASM.
+
+- `Document::read_table(index)` gives a `Table`: kind (binary / ASCII),
+  rows, columns (`TFORM`, `TDIM`, `TUNIT`, `TSCAL` / `TZERO`, `TNULL`,
+  `TLMIN` / `TLMAX`, offsets, widths) and `column(ref, rows, options)`
+  returning typed data: L, X (bits), B, signed byte (`TZERO = -128`), I, J,
+  K, unsigned I / J / K (`TZERO` 2^15 / 2^31 / 2^63, the last one checked
+  on the card text), E, D, C, M, A, and P / Q variable-length arrays.
+  Scaling and `TNULL` (to NaN) are applied unless asked not to. ASCII
+  tables (`TABLE`): `Aw`, `Iw`, `Fw.d`, `Ew.d`, `Dw.d`, implied decimals,
+  blank and `TNULL` fields.
+- Event binning (`bin_events`) ported line by line from the TypeScript:
+  same column picking, ranges, centring, WCS copy (`TCRVL` / `TCDLT` /
+  `TCRPX` / `TCTYP` / `TCUNI` / `TCROT` and the `TC*n` forms) and card
+  formatting, so JS9 gets identical images and headers.
+- Filters are parsed and evaluated by a small Rust expression language with
+  the JavaScript semantics the old compiled filters had: `+ - * / %`,
+  comparisons, `&& || !`, `Math.*` / bare `abs sqrt log exp pow min max
+  floor ceil round sin cos tan atan2 ...`, column names, `col=lo:hi` ranges
+  (either end open). No `eval`, no `new Function`: a hostile filter is a
+  parse error. Limits: 16 KB, 64 levels of nesting, 2000 nodes.
+- Behaviour changes: a single `=` outside a range now means equality (it was
+  an assignment that made the filter always true); X columns get their real
+  byte width in the table metadata (it was `repeat` bytes).
+- WASM: `fixi_doc_read_table` (JSON), `fixi_doc_read_column` and
+  `fixi_doc_bin_table` (blob handles: JSON metadata plus a binary payload,
+  `fixi_blob_*`). TypeScript: `Fixi.readTable(source, hdu)`,
+  `Fixi.readColumn(source, hdu, column, { start, end, scaling })` (a typed
+  array per column type; complex columns as interleaved pairs).
+- Tests: a golden snapshot of the old TypeScript binning (47 cases: 36
+  filters, option sets, synthetic tables), identical; every column of three
+  new fixtures (`test/data/tables/`) against cfitsio, identical (ASCII
+  numbers within 1 ulp, where cfitsio's own parsing rounds off); hostile
+  filters; mutated tables never panic.
+- Not done: ASCII tables can be read but the JS9 path still bins binary
+  tables only, as before.
+
 ## 0.14.0
 
 Partial reads (spec 7, part 1): a box, cube planes, rows, decimation,

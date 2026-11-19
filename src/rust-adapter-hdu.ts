@@ -9,8 +9,8 @@ namespace FixiRustAdapterHdu {
       .filter((name) => !!name);
   }
 
-  function parsedHduByIndex(cache: FixiCacheEntry, index: number): FixiParsedHdu | null {
-    const hdus = cache.parsedHdus || [];
+  function summaryHduByIndex(cache: FixiCacheEntry, index: number): FixiHduSummary | null {
+    const hdus = (cache.summary && cache.summary.hdus) || [];
     for (let i = 0; i < hdus.length; i += 1) {
       if (hdus[i].index === index) {
         return hdus[i];
@@ -19,11 +19,11 @@ namespace FixiRustAdapterHdu {
     return null;
   }
 
-  function findTableByExtList(cache: FixiCacheEntry, extList: string[]): FixiParsedHdu | null {
+  function findTableByExtList(cache: FixiCacheEntry, extList: string[]): FixiHduSummary | null {
     if (!extList.length) {
       return null;
     }
-    const hdus = cache.parsedHdus || [];
+    const hdus = (cache.summary && cache.summary.hdus) || [];
     for (let i = 0; i < hdus.length; i += 1) {
       const hdu = hdus[i];
       if (!FixiFitsTable.isTableHdu(hdu)) {
@@ -37,8 +37,8 @@ namespace FixiRustAdapterHdu {
     return null;
   }
 
-  function firstTableHdu(cache: FixiCacheEntry): FixiParsedHdu | null {
-    const hdus = cache.parsedHdus || [];
+  function firstTableHdu(cache: FixiCacheEntry): FixiHduSummary | null {
+    const hdus = (cache.summary && cache.summary.hdus) || [];
     for (let i = 0; i < hdus.length; i += 1) {
       if (FixiFitsTable.isTableHdu(hdus[i])) {
         return hdus[i];
@@ -250,7 +250,7 @@ namespace FixiRustAdapterHdu {
 
   function buildJS9TableHdu(
     cache: FixiCacheEntry,
-    parsed: FixiParsedHdu,
+    parsed: FixiHduSummary,
     table: FixiTableBinningResult,
     options: FixiRequestOptions
   ): any {
@@ -316,11 +316,12 @@ namespace FixiRustAdapterHdu {
     const request = FixiRustAdapterShared.normalizeOptions(options);
     const cache = await FixiRustAdapterSource.getCacheEntry(source, strict);
     const hduIndex = resolveHduIndex(cache, request, adapter && adapter.options ? adapter.options : null);
-    const parsed = parsedHduByIndex(cache, hduIndex);
+    const parsed = summaryHduByIndex(cache, hduIndex);
 
     let hdu: any;
     if (parsed && FixiFitsTable.isTableHdu(parsed)) {
-      const table = FixiFitsTable.extractTableImage(cache.bytes, parsed, request, adapter && adapter.options);
+      const document = FixiRustAdapterSource.getDocument(cache, strict);
+      const table = FixiFitsTable.extractTableImage(document, hduIndex, request, adapter && adapter.options);
       hdu = buildJS9TableHdu(cache, parsed, table, request);
     } else {
       const image = await extractImage(cache, hduIndex, strict);
@@ -332,17 +333,59 @@ namespace FixiRustAdapterHdu {
 
   export async function extractFromSource(source: any, hduIndex: number, strict: boolean): Promise<any> {
     const cache = await FixiRustAdapterSource.getCacheEntry(source, strict);
-    const parsed = parsedHduByIndex(cache, hduIndex);
+    const parsed = summaryHduByIndex(cache, hduIndex);
     if (parsed && FixiFitsTable.isTableHdu(parsed)) {
       const tableDefaults = {
         table: { xdim: 4096, ydim: 4096, bin: 1 },
         binMode: "s"
       };
-      const table = FixiFitsTable.extractTableImage(cache.bytes, parsed, { extnum: hduIndex }, tableDefaults);
+      const document = FixiRustAdapterSource.getDocument(cache, strict);
+      const table = FixiFitsTable.extractTableImage(document, hduIndex, { extnum: hduIndex }, tableDefaults);
       return buildJS9TableHdu(cache, parsed, table, { extnum: hduIndex });
     }
     const image = await extractImage(cache, hduIndex, strict);
     return buildJS9Hdu(cache, image, { extnum: hduIndex });
+  }
+
+  /** Layout of table HDU `hduIndex` (spec 5). */
+  export async function readTable(source: any, hduIndex: number, strict: boolean): Promise<FixiTableInfo> {
+    const cache = await FixiRustAdapterSource.getCacheEntry(source, strict);
+    return JSON.parse(FixiRustAdapterSource.getDocument(cache, strict).readTableJson(Number(hduIndex)));
+  }
+
+  const COLUMN_ARRAYS: Record<string, any> = {
+    bit: Uint8Array,
+    uint8: Uint8Array,
+    int8: Int8Array,
+    int16: Int16Array,
+    uint16: Uint16Array,
+    int32: Int32Array,
+    uint32: Uint32Array,
+    int64: BigInt64Array,
+    uint64: BigUint64Array,
+    float32: Float32Array,
+    float64: Float64Array,
+    complex64: Float32Array,
+    complex128: Float64Array
+  };
+
+  /** A column of table HDU `hduIndex`, as a typed array or an array. */
+  export async function readColumn(
+    source: any,
+    hduIndex: number,
+    column: string | number,
+    strict: boolean,
+    options: FixiReadColumnOptions
+  ): Promise<FixiColumn> {
+    const cache = await FixiRustAdapterSource.getCacheEntry(source, strict);
+    const opts: any = { column };
+    if (options && options.start !== undefined) opts.start = options.start;
+    if (options && options.end !== undefined) opts.end = options.end;
+    if (options && options.scaling !== undefined) opts.scaling = !!options.scaling;
+    const { meta, bytes } = FixiRustAdapterSource.getDocument(cache, strict).readColumn(Number(hduIndex), opts);
+    const Ctor = COLUMN_ARRAYS[meta.dtype];
+    const data = Ctor ? new Ctor(bytes.buffer, bytes.byteOffset, bytes.byteLength / Ctor.BYTES_PER_ELEMENT) : meta.values;
+    return { column: meta.column, dtype: meta.dtype, data, start: meta.start, end: meta.end };
   }
 
   /**

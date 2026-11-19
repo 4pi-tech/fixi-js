@@ -74,18 +74,18 @@ namespace FixiRustAdapterVfs {
     return readNodeFileBytes(key);
   }
 
-  function hduType(parsed: FixiParsedHdu): string {
-    const xtension = String(parsed.xtension || "").toUpperCase();
-    if (parsed.isImage) {
-      return "image";
+  function hduType(hdu: FixiHduSummary): string {
+    switch (String(hdu.kind || "")) {
+      case "image":
+      case "compressed-image":
+        return "image";
+      case "bintable":
+        return "bintable";
+      case "table":
+        return "atable";
+      default:
+        return "other";
     }
-    if (xtension === "BINTABLE") {
-      return "bintable";
-    }
-    if (xtension === "TABLE") {
-      return "atable";
-    }
-    return "other";
   }
 
   export function registerSourceFile(source: any, bytes: Uint8Array): string {
@@ -156,9 +156,9 @@ namespace FixiRustAdapterVfs {
     if (!bytes || !bytes.length) {
       return null;
     }
-    let parsed: FixiParsedHdu[];
+    let parsed: FixiHduSummary[];
     try {
-      parsed = FixiFitsTable.parseFitsHdus(bytes);
+      parsed = JSON.parse(FixiWasmRuntime.parseSummary(bytes, false)).hdus || [];
     } catch (_error) {
       return null;
     }

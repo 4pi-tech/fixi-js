@@ -75,50 +75,6 @@ interface FixiWarning {
   message: string;
 }
 
-interface FixiParsedHdu {
-  index: number;
-  cards: string[];
-  head: Record<string, any>;
-  dataOffset: number;
-  dataLength: number;
-  bitpix: number | null;
-  naxis: number | null;
-  axis: number[];
-  extname: string | null;
-  xtension: string | null;
-  isImage: boolean;
-  /** BINTABLE with ZIMAGE = T: an image, never a table to bin. */
-  isCompressedImage?: boolean;
-}
-
-interface FixiTableColumn {
-  name: string;
-  index: number;
-  format: string;
-  code: string;
-  type: string;
-  size: number;
-  repeat: number;
-  width: number;
-  offset: number;
-  unit: any;
-  disp: any;
-  zero: any;
-  scale: any;
-  min: number | null;
-  max: number | null;
-}
-
-interface FixiTableLayout {
-  hduIndex: number;
-  head: Record<string, any>;
-  cards: string[];
-  rowWidth: number;
-  rowCount: number;
-  columns: FixiTableColumn[];
-  byName: Record<string, FixiTableColumn>;
-}
-
 interface FixiTableBinningResult {
   image: Int32Array;
   dmin: number;
@@ -136,7 +92,6 @@ interface FixiCacheEntry {
   sourceName: string;
   bytes: Uint8Array;
   summary: FixiFitsSummary;
-  parsedHdus: FixiParsedHdu[];
   compression: string;
   vfile?: string;
   /** Parsed documents kept in WASM memory, one per compliance mode used. */
@@ -210,5 +165,58 @@ interface FixiTypedImage {
   blankCount: number;
   warnings: FixiWarning[];
   compression?: FixiCompression;
+}
+
+/** A column of `Fixi.readTable`. */
+interface FixiColumnInfo {
+  name: string;
+  /** Field number, from 1. */
+  index: number;
+  tform: string;
+  code: string;
+  element: string | null;
+  repeat: number;
+  dims: number[] | null;
+  unit: string | null;
+  tscal: number;
+  tzero: number;
+  /** TNULLn of an integer column (a decimal string: it may exceed 2^53). */
+  tnull: string | null;
+  tnullText: string | null;
+  variableLength: boolean;
+  offset: number;
+  width: number;
+  min: number | null;
+  max: number | null;
+}
+
+/** Result of `Fixi.readTable`. */
+interface FixiTableInfo {
+  hdu: number;
+  kind: "binary" | "ascii";
+  nrows: number;
+  rowWidth: number;
+  columns: FixiColumnInfo[];
+  warnings: FixiWarning[];
+}
+
+interface FixiReadColumnOptions extends FixiInitOptions {
+  /** First row, from 0 (default 0). */
+  start?: number;
+  /** One past the last row (default: all rows). */
+  end?: number;
+  /** Apply TSCALn / TZEROn (default true): see the Rust ColumnReadOptions. */
+  scaling?: boolean;
+}
+
+/** Result of `Fixi.readColumn`. */
+interface FixiColumn {
+  column: string;
+  /** uint8, int16, ..., float64, complex64, complex128, bit, bool, string, varlen. */
+  dtype: string;
+  /** Values (typed array for numbers; complex as interleaved pairs). */
+  data: FixiTypedArray | Array<any>;
+  start: number;
+  end: number;
 }
 

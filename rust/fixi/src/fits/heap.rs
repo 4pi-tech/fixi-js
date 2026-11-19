@@ -201,7 +201,7 @@ impl<'a> Table<'a> {
         self.columns.iter().position(|c| c.name == name)
     }
 
-    fn cell(&self, row: usize, col: usize) -> Result<&'a [u8], Error> {
+    pub(crate) fn cell(&self, row: usize, col: usize) -> Result<&'a [u8], Error> {
         let column = &self.columns[col];
         let width = column.form.width().unwrap_or(0);
         if row >= self.rows {

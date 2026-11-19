@@ -23,14 +23,20 @@ namespace FixiRustAdapterMontage {
   }
 
   function resolveImageHduIndex(bytes: Uint8Array, extSpec: string): number {
-    const parsed = FixiFitsTable.parseFitsHdus(bytes);
+    let parsed: FixiHduSummary[];
+    try {
+      parsed = JSON.parse(FixiWasmRuntime.parseSummary(bytes, false)).hdus || [];
+    } catch (_error) {
+      return 0;
+    }
     if (!parsed.length) {
       return 0;
     }
+    const isImage = (hdu: FixiHduSummary) => hdu.kind === "image" || hdu.kind === "compressed-image";
 
     const ext = String(extSpec || "").trim();
     if (!ext) {
-      const firstImage = parsed.find((hdu) => hdu.isImage);
+      const firstImage = parsed.find(isImage);
       return firstImage ? firstImage.index : parsed[0].index;
     }
 
@@ -49,7 +55,7 @@ namespace FixiRustAdapterMontage {
       return byName.index;
     }
 
-    const firstImage = parsed.find((hdu) => hdu.isImage);
+    const firstImage = parsed.find(isImage);
     return firstImage ? firstImage.index : parsed[0].index;
   }
 

@@ -21,6 +21,7 @@ mod header;
 mod image;
 mod pixels;
 mod region;
+pub mod table;
 #[cfg(feature = "xisf")]
 mod xisf;
 
@@ -34,6 +35,10 @@ pub use hdu::{Compression, Hdu, HduKind};
 pub use header::{Header, Value};
 pub use image::{Image, OutputType, PixelData, ReadOptions, Scaling};
 pub use region::Region;
+pub use table::{
+    bin_events, BinOptions, BinnedImage, ColumnData, ColumnInfo, ColumnReadOptions, ColumnRef,
+    Filter, Table, TableKind,
+};
 
 /// Version of this crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -46,3 +51,5 @@ pub(crate) const VALID_BITPIX: [i32; 6] = [8, 16, 32, 64, -32, -64];
 mod partial_tests;
 #[cfg(test)]
 mod robustness;
+#[cfg(test)]
+mod table_tests;

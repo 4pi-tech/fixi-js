@@ -82,6 +82,32 @@ namespace FixiRuntime {
       );
     };
 
+    /** Columns of a table HDU (BINTABLE or ASCII TABLE): `{nrows, columns}`. */
+    Fixi.readTable = function readTable(source: any, hduIndex: number, options?: FixiInitOptions): Promise<FixiTableInfo> {
+      const strict =
+        FixiCore.normalizeComplianceMode(Fixi, options && options.fitsCompliance) === Fixi.COMPLIANCE_MODES.STRICT;
+      return FixiWasmRuntime.init(options).then(() => FixiRustAdapterHdu.readTable(source, hduIndex, strict));
+    };
+
+    /**
+     * One column of a table HDU, by name (case-insensitive) or field number
+     * (from 1), rows `start..end`: a typed array for numbers (BigInt64Array
+     * for 64-bit integers, interleaved pairs for complex), an array for
+     * strings, booleans and variable-length columns.
+     */
+    Fixi.readColumn = function readColumn(
+      source: any,
+      hduIndex: number,
+      column: string | number,
+      options?: FixiReadColumnOptions
+    ): Promise<FixiColumn> {
+      const strict =
+        FixiCore.normalizeComplianceMode(Fixi, options && options.fitsCompliance) === Fixi.COMPLIANCE_MODES.STRICT;
+      return FixiWasmRuntime.init(options).then(() =>
+        FixiRustAdapterHdu.readColumn(source, hduIndex, column, strict, options || {})
+      );
+    };
+
     Fixi.createRustWasmAdapter = function createRustWasmAdapter(): any {
       if (!FixiWasmRuntime.isReady()) {
         throw new Error('Fixi Rust/WASM runtime is not initialized; call Fixi.init() first');

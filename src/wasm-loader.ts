@@ -62,6 +62,13 @@ namespace FixiWasmRuntime {
       maxStarsReturned: number,
       errOut: number
     ): number;
+    fixi_doc_read_table(doc: number, index: number, errOut: number): number;
+    fixi_doc_read_column(doc: number, index: number, optsPtr: number, optsLen: number, errOut: number): number;
+    fixi_doc_bin_table(doc: number, index: number, optsPtr: number, optsLen: number, errOut: number): number;
+    fixi_blob_meta(blob: number): number;
+    fixi_blob_data_ptr(blob: number): number;
+    fixi_blob_data_bytes(blob: number): number;
+    fixi_blob_free(blob: number): number;
     fixi_buf_ptr(buf: number): number;
     fixi_buf_len(buf: number): number;
     fixi_buf_free(buf: number): number;
@@ -489,6 +496,34 @@ namespace FixiWasmRuntime {
     }
   }
 
+  // Calls `fn` with `value` as JSON in WASM memory.
+  function withJson(value: any, fn: (ptr: number, len: number) => number): number {
+    const exports = currentExports();
+    const json = new TextEncoder().encode(JSON.stringify(value === undefined ? {} : value));
+    const ptr = exports.fixi_alloc(json.length);
+    try {
+      new Uint8Array(exports.memory.buffer, ptr, json.length).set(json);
+      return check(fn(ptr, json.length), "unknown table error");
+    } finally {
+      exports.fixi_dealloc(ptr, json.length);
+    }
+  }
+
+  // Reads a blob (metadata JSON + payload, copied out) and frees it.
+  function takeBlob(blob: number): { meta: any; bytes: Uint8Array } {
+    const exports = currentExports();
+    try {
+      const meta = takeJson(check(exports.fixi_blob_meta(blob), "invalid blob"), "table");
+      const ptr = exports.fixi_blob_data_ptr(blob);
+      const len = exports.fixi_blob_data_bytes(blob);
+      // The payload is unaligned in WASM memory: copy the bytes, then view.
+      const bytes = ptr && len > 0 ? new Uint8Array(exports.memory.buffer.slice(ptr, ptr + len)) : new Uint8Array(0);
+      return { meta, bytes };
+    } finally {
+      exports.fixi_blob_free(blob);
+    }
+  }
+
   // JSON options for fixi_doc_read_image, or "" for a plain read.
   function imageRequest(options?: FixiReadImageOptions): string {
     if (!options) {
@@ -576,6 +611,28 @@ namespace FixiWasmRuntime {
         img = exports.fixi_doc_read_image(this.live(), index, 0, 0, err);
       }
       return new WasmImage(check(img, "unknown FITS extraction error"));
+    }
+
+    /** Layout of the table in HDU `index` (JSON). */
+    readTableJson(index: number): string {
+      const buf = check(currentExports().fixi_doc_read_table(this.live(), index, errOut()), "unknown table error");
+      return takeBuffer(buf);
+    }
+
+    /** A column: `{meta, bytes}` (bytes empty for JSON-valued columns). */
+    readColumn(index: number, options: any): { meta: any; bytes: Uint8Array } {
+      const exports = currentExports();
+      const live = this.live();
+      return takeBlob(withJson(options, (ptr, len) => exports.fixi_doc_read_column(live, index, ptr, len, errOut())));
+    }
+
+    /** Bins the events of table HDU `index` for JS9 (request + defaults). */
+    binTable(index: number, request: any): { meta: any; image: Int32Array } {
+      const exports = currentExports();
+      const live = this.live();
+      const blob = takeBlob(withJson(request, (ptr, len) => exports.fixi_doc_bin_table(live, index, ptr, len, errOut())));
+      const image = new Int32Array(blob.bytes.buffer, blob.bytes.byteOffset, blob.bytes.byteLength / 4);
+      return { meta: blob.meta, image };
     }
 
     readImage(index: number, options?: FixiReadImageOptions): { metaJson: string; image: any } {

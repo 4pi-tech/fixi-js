@@ -52,3 +52,25 @@ All fixtures were copied from local source files under:
   `node test/data/scripts/make-blank-i16.js`.
   `compressed/tiles/cube.rice.fits.fz` is that cube packed in 16 x 12 x 1
   tiles (`make-fpack-fixtures.sh`).
+- `tables/*.fits`: synthetic tables written by
+  `node test/data/scripts/make-table-fixtures.js` (all pass `fitsverify`).
+  `events.fits`: 5000 events (TIME, X, Y, PHA, PI, CCD_ID, GRADE, FLAG,
+  NAME, STATUS) with `TLMIN` / `TLMAX` and `TC*` WCS keywords on X / Y.
+  `columns.fits`: one column of each binary type (L, 12X, B, I with `TZERO
+  32768`, J with `TNULL` / `TSCAL` / `TZERO`, K, E, D, C, M, 4A, 3J, 6E with
+  `TDIM (3,2)`, 1PJ and 1QD variable-length arrays). `ascii.fits`: an ASCII
+  table (`A10`, `I6` with a `******` null, `F8.3`, `E12.4`, `D15.7`).
+
+| File | Size (bytes) | SHA256 |
+|---|---:|---|
+| `tables/events.fits` | 204480 | `e5b87746a4c430faf9b53fcbcffc422c27f4b419b45294e2fc3988d6b1f11396` |
+| `tables/columns.fits` | 14400 | `171b4f684770ba3d0adf55fdb29e8b4099f480f8e17f8411c95fa9caf14165d2` |
+| `tables/ascii.fits` | 8640 | `ef1191f636f9c431bb712c18f20858be2d6188842e4e4ff623e8331835123c94` |
+
+- `snapshots/tables-v1.json`: what the 0.14 TypeScript table code produced
+  (binned image, header cards, table metadata) for the cases in
+  `test/helpers/table-cases.js`, recorded by
+  `node test/data/scripts/record-table-golden.js` run with a `dist/` built
+  from 0.14.0.
+  `test/table-golden.test.js` compares the Rust binning against it. It is a
+  record of the old behaviour: do not regenerate it from a newer build.

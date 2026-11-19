@@ -45,6 +45,11 @@ pub enum Error {
         /// HDU index.
         hdu: usize,
     },
+    /// The HDU exists but holds no table.
+    NotATable {
+        /// HDU index.
+        hdu: usize,
+    },
     /// An HDU index past the end of the document.
     IndexOutOfRange {
         /// Requested index.
@@ -90,6 +95,7 @@ impl Error {
             Error::MissingKeyword { .. } => "missing_keyword",
             Error::Unsupported { .. } => "unsupported",
             Error::NotAnImage { .. } => "not_an_image",
+            Error::NotATable { .. } => "not_a_table",
             Error::IndexOutOfRange { .. } => "index_out_of_range",
             Error::Decompression { .. } => "decompression",
             Error::Checksum { .. } => "checksum",
@@ -124,6 +130,7 @@ impl fmt::Display for Error {
             } => write!(f, "unsupported in HDU {}: {}", hdu, what),
             Error::Unsupported { hdu: None, what } => write!(f, "unsupported: {}", what),
             Error::NotAnImage { hdu } => write!(f, "HDU {} is not an image extension", hdu),
+            Error::NotATable { hdu } => write!(f, "HDU {} is not a table extension", hdu),
             Error::IndexOutOfRange { index, count } => {
                 write!(
                     f,

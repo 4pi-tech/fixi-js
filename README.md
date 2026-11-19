@@ -26,6 +26,9 @@ for JS9 integration.
   (`Fixi.readImage`, `OutputType` in Rust); the JS9 path keeps receiving
   `Float32Array`, unchanged. `computeZscale` / `computeStarMetrics` keep a
   `Float64Array` in double precision.
+- Binary and ASCII tables are read in Rust (`Fixi.readTable` /
+  `Fixi.readColumn`, `Document::read_table`); event lists are binned there
+  too, with filters parsed by a small expression language (no `eval`).
 - JS9 compatibility helpers (`configureForJS9`, options normalization, strict checks)
   are provided by `Fixi`.
 - Integer FITS pixels equal to `BLANK` are decoded as `NaN` (compared on the
@@ -130,6 +133,17 @@ Global/browser object and CommonJS export: `Fixi`
   `stride: [...]` and `thumbnail: maxSide` read part of the image: only the
   needed bytes, or tiles of a compressed image, are decoded, and the
   returned header's `NAXISn`, WCS and `LTV` / `LTM` describe that part.
+- `Fixi.readTable(source, hduIndex)`: a table's kind, row count and
+  columns (name, `TFORM`, repeat, `TDIM`, unit, scaling, `TNULL`, ...).
+- `Fixi.readColumn(source, hduIndex, column, { start, end, scaling })`: one
+  column (name or 1-based index) as a typed array matching its type
+  (`Int16Array`, `Float64Array`, `BigInt64Array`, ...; logical and bit
+  columns as `Uint8Array`, complex as interleaved pairs, strings and
+  variable-length arrays as arrays). `TSCAL` / `TZERO` and `TNULL` are
+  applied unless `scaling: false`.
+- Event filters (the JS9 `filter` option) accept `+ - * / %`, comparisons,
+  `&& || !`, `Math.` functions, column names and `col=lo:hi` ranges; `=` is
+  equality.
 - `Fixi.createRustWasmAdapter()`
 - `Fixi.configureForJS9(adapter, cfg)`
 - `Fixi.registerCompressionDecoder(name, decoderFn)`

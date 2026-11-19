@@ -25,6 +25,21 @@ fn exercise(bytes: Vec<u8>) {
         if let Ok(doc) = Document::from_bytes(bytes.clone(), &ParseOptions::new(compliance)) {
             for i in 0..doc.hdus().len() + 1 {
                 let _ = doc.read_image(i, &ReadOptions::default());
+                if let Ok(table) = doc.read_table(i) {
+                    for c in 1..=table.columns.len() {
+                        let _ = table.column(
+                            crate::table::ColumnRef::Index(c),
+                            0..table.nrows,
+                            &crate::table::ColumnReadOptions::default(),
+                        );
+                    }
+                    let opts = crate::table::BinOptions {
+                        dims: (64.0, 64.0),
+                        filter: Some("x > 1 && pha=10:200 || abs(y) < 5".to_string()),
+                        ..Default::default()
+                    };
+                    let _ = crate::table::bin_events(&table, &opts);
+                }
             }
         }
     }
@@ -135,6 +150,23 @@ fn every_compressed_fixture_decodes() {
         }
     }
     assert!(decoded >= 18, "{decoded} compressed fixtures decoded");
+}
+
+#[test]
+fn mutated_tables_never_panic() {
+    for (i, rel) in [
+        "tables/events.fits",
+        "tables/columns.fits",
+        "tables/ascii.fits",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bytes = fixture(rel);
+        // events.fits is 200 kB: mutate its first 30 kB (headers, rows).
+        let cut = &bytes[..bytes.len().min(30_000)];
+        mutate_and_exercise(0x9E37_79B9_7F4A_7C15 + i as u64, cut, 120);
+    }
 }
 
 #[cfg(feature = "xisf")]

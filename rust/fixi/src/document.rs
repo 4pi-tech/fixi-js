@@ -171,6 +171,22 @@ impl Document {
 }
 
 impl Document {
+    /// The table of HDU `index` (`BINTABLE` or ASCII `TABLE`): its columns,
+    /// and typed access to its rows.
+    pub fn read_table(&self, index: usize) -> Result<crate::table::Table<'_>, Error> {
+        match &self.parsed {
+            Parsed::Fits(hdus) => {
+                let hdu = hdus.get(index).ok_or(Error::IndexOutOfRange {
+                    index,
+                    count: hdus.len(),
+                })?;
+                crate::table::Table::open(&self.bytes, hdu)
+            }
+            #[cfg(feature = "xisf")]
+            Parsed::Xisf(_) => Err(Error::NotATable { hdu: index }),
+        }
+    }
+
     /// A preview of HDU `index` at most `max_side` pixels on its longer
     /// side: the same stride on both axes (nearest sample, no averaging),
     /// plane 0 of a cube. Only the needed bytes (or tiles) are decoded.
