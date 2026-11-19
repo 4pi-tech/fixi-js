@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use fixi::{
-    Compliance, Document, Error, Format, Hdu, Header, Image, OutputType, ParseOptions, PixelData,
+    Card, CardKind, Compliance, Document, Error, Format, Hdu, Header, Image, OutputType, ParseOptions, PixelData,
     ReadOptions, Region, StarMetrics, StarMetricsOptions, Value, Warning, ZscaleOptions,
 };
 use serde::Serialize;
@@ -666,7 +666,65 @@ fn value_json(value: &Value) -> Json {
         Value::Int(v) => json!(v),
         Value::Float(v) => num(*v),
         Value::String(v) => json!(v),
+        // The flat `header` object keeps its pre-spec-4 shape: a big
+        // integer was a number there.
+        Value::BigInt(_) => value.as_f64().map_or(Json::Null, num),
+        Value::Complex(re, im) => json!([num(*re), num(*im)]),
+        Value::Undefined => Json::Null,
     }
+}
+
+/// One card of `fixi_doc_header`: `{keyword, kind, value, valueType,
+/// comment}`; a big integer is its exact decimal text.
+fn card_json(card: &Card) -> Json {
+    let kind = match card.kind {
+        CardKind::Value => "value",
+        CardKind::Commentary => "commentary",
+        CardKind::Hierarch => "hierarch",
+        CardKind::End => "end",
+    };
+    let value = match &card.value {
+        Some(Value::BigInt(v)) => json!(v),
+        Some(v) => value_json(v),
+        None => Json::Null,
+    };
+    json!({
+        "keyword": card.keyword,
+        "kind": kind,
+        "value": value,
+        "valueType": card.value.as_ref().map(Value::type_name),
+        "comment": card.comment,
+    })
+}
+
+/// The header of HDU `index` in file order, as a JSON buffer:
+/// `{hdu, cards: [{keyword, kind, value, valueType, comment}]}` (`END` left
+/// out). For a tile-compressed image, the image header.
+#[no_mangle]
+pub extern "C" fn fixi_doc_header(doc: i32, index: usize, err_out: *mut u32) -> i32 {
+    clear(err_out);
+    DOCS.with(|t| {
+        let docs = t.borrow();
+        let Some(doc) = docs.get(doc) else {
+            return fail(
+                err_out,
+                ERR_INVALID_HANDLE,
+                "invalid_handle",
+                format!("unknown document handle {}", doc),
+            );
+        };
+        match doc.header(index) {
+            Ok(header) => json_buf(&json!({
+                "hdu": index,
+                "cards": header
+                    .iter()
+                    .filter(|c| c.kind != CardKind::End)
+                    .map(card_json)
+                    .collect::<Vec<_>>(),
+            })),
+            Err(error) => fail_fixi(err_out, error),
+        }
+    })
 }
 
 fn map_json<'a>(values: impl Iterator<Item = (&'a str, &'a Value)>) -> Json {
@@ -678,7 +736,7 @@ fn map_json<'a>(values: impl Iterator<Item = (&'a str, &'a Value)>) -> Json {
 }
 
 fn header_json(header: &Header) -> Json {
-    map_json(header.iter())
+    map_json(header.values().iter().map(|(k, v)| (k.as_str(), v)))
 }
 
 fn warnings_json(warnings: &[Warning]) -> Json {
@@ -704,7 +762,7 @@ fn hdu_json(hdu: &Hdu) -> Json {
         "extname": hdu.extname,
         "dataOffset": hdu.data_offset,
         "dataLength": hdu.data_len,
-        "cardCount": hdu.header.cards().len(),
+        "cardCount": hdu.header.raw_cards().len(),
     });
     if let Some(c) = &hdu.compression {
         out["compression"] = compression_json(c);
@@ -750,7 +808,7 @@ fn image_json(image: &Image) -> Json {
         out.insert("scaling".into(), scaling);
     }
     out.insert("header".into(), header_json(&image.header));
-    out.insert("cards".into(), json!(image.header.cards()));
+    out.insert("cards".into(), json!(image.header.raw_cards()));
     if let Some(c) = &image.compression {
         out.insert("compression".into(), compression_json(c));
     }

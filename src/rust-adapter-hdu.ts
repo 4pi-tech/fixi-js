@@ -347,6 +347,12 @@ namespace FixiRustAdapterHdu {
     return buildJS9Hdu(cache, image, { extnum: hduIndex });
   }
 
+  /** Header cards of HDU `hduIndex`, in file order (spec 4). */
+  export async function getHeader(source: any, hduIndex: number, strict: boolean): Promise<FixiHeaderCard[]> {
+    const cache = await FixiRustAdapterSource.getCacheEntry(source, strict);
+    return JSON.parse(FixiRustAdapterSource.getDocument(cache, strict).headerJson(Number(hduIndex))).cards;
+  }
+
   /** Layout of table HDU `hduIndex` (spec 5). */
   export async function readTable(source: any, hduIndex: number, strict: boolean): Promise<FixiTableInfo> {
     const cache = await FixiRustAdapterSource.getCacheEntry(source, strict);

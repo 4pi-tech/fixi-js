@@ -12,7 +12,7 @@ use std::io::Read;
 use flate2::read::{GzDecoder, ZlibDecoder};
 
 use super::heap::Table;
-use super::{native_ints, resolve_blank, unsigned_convention, HeaderBuilder, ParsedHdu};
+use super::{native_ints, parse_header, resolve_blank, unsigned_convention, ParsedHdu};
 use crate::document::Format;
 use crate::error::{Error, Warning};
 use crate::hdu::Compression;
@@ -241,6 +241,19 @@ fn card(key: &str, value: &str) -> String {
 
 /// Cards of the uncompressed image, from the cards of the table (FITS 4.0
 /// §10.1.1, as cfitsio presents them).
+/// Cards, flat keyword map and lines of a reconstructed image header.
+pub(crate) type ImageHeader = (Vec<crate::header::Card>, BTreeMap<String, Value>, Vec<String>);
+
+/// The image header of a compressed HDU: its cards, flat map and lines.
+pub(crate) fn image_header(hdu: &ParsedHdu, info: &TiledInfo) -> Result<ImageHeader, Error> {
+    let cards = image_cards(hdu, info);
+    let padded: Vec<String> = cards.iter().map(|c| format!("{:<80}", c)).collect();
+    let lines: Vec<&[u8]> = padded.iter().map(|c| c.as_bytes()).collect();
+    // Warnings were already reported for the compressed header.
+    let (records, values, _) = parse_header(&lines, hdu.index, false)?;
+    Ok((records, values, cards))
+}
+
 pub(crate) fn image_cards(hdu: &ParsedHdu, info: &TiledInfo) -> Vec<String> {
     let header = &hdu.header;
     let mut out = Vec::with_capacity(hdu.cards.len());
@@ -432,12 +445,7 @@ pub(crate) fn decode(
     }
 
     // Reconstructed header and its BLANK, for integer images.
-    let cards = image_cards(hdu, info);
-    let mut builder = HeaderBuilder::default();
-    for c in &cards {
-        builder.push(c.as_bytes());
-    }
-    let values = builder.values;
+    let (records, values, cards) = image_header(hdu, info)?;
     let mut warnings: Vec<Warning> = Vec::new();
     let blank = resolve_blank(index, &values, info.zbitpix, strict, &mut warnings)?;
     let bzero = values.get("BZERO").and_then(Value::as_f64).unwrap_or(0.0);
@@ -689,7 +697,7 @@ pub(crate) fn decode(
         }
     };
 
-    let mut header = Header::new(values, cards);
+    let mut header = Header::from_cards(records, cards);
     match output {
         OutputType::F32 => {
             header.insert("FIXI_ORIG_BITPIX", Value::Int(info.zbitpix as i64));
@@ -725,7 +733,7 @@ pub(crate) fn decode(
         properties: BTreeMap::new(),
         warnings,
         compression: Some(info.public()),
-        compressed_header: Some(Header::new(hdu.header.clone(), hdu.cards.clone())),
+        compressed_header: Some(hdu.full_header()),
     })
 }
 

@@ -3,6 +3,7 @@
 use crate::error::{Error, Warning};
 use crate::fits;
 use crate::hdu::Hdu;
+use crate::header::Header;
 use crate::image::{Image, OutputType, ReadOptions};
 use crate::region::Region;
 #[cfg(feature = "xisf")]
@@ -81,7 +82,7 @@ impl Document {
         if is_xisf(&bytes) {
             return Self::from_xisf(bytes, options);
         }
-        let parsed = fits::parse_hdus(&bytes, options.strict())?;
+        let (parsed, warnings) = fits::parse_hdus(&bytes, options.strict())?;
         let hdus = parsed.iter().map(fits::ParsedHdu::to_hdu).collect();
         Ok(Self {
             bytes,
@@ -89,7 +90,7 @@ impl Document {
             format: Format::Fits,
             hdus,
             parsed: Parsed::Fits(parsed),
-            warnings: Vec::new(),
+            warnings,
         })
     }
 
@@ -171,6 +172,36 @@ impl Document {
 }
 
 impl Document {
+    /// The header of HDU `index`, cards in file order. For a tile-compressed
+    /// image, the header of the image it holds (as cfitsio presents it); the
+    /// header of the compressed table itself is [`Hdu::header`].
+    pub fn header(&self, index: usize) -> Result<Header, Error> {
+        match &self.parsed {
+            Parsed::Fits(hdus) => {
+                let hdu = hdus.get(index).ok_or(Error::IndexOutOfRange {
+                    index,
+                    count: hdus.len(),
+                })?;
+                match &hdu.tiled {
+                    Some(info) => {
+                        let (records, _, cards) = fits::tiled::image_header(hdu, info)?;
+                        Ok(Header::from_cards(records, cards))
+                    }
+                    None => Ok(hdu.full_header()),
+                }
+            }
+            #[cfg(feature = "xisf")]
+            Parsed::Xisf(_) => self
+                .hdus
+                .get(index)
+                .map(|h| h.header.clone())
+                .ok_or(Error::IndexOutOfRange {
+                    index,
+                    count: self.hdus.len(),
+                }),
+        }
+    }
+
     /// The table of HDU `index` (`BINTABLE` or ASCII `TABLE`): its columns,
     /// and typed access to its rows.
     pub fn read_table(&self, index: usize) -> Result<crate::table::Table<'_>, Error> {

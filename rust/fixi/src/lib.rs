@@ -32,7 +32,7 @@ pub use analysis::{
 pub use document::{is_xisf, Compliance, Document, Format, ParseOptions};
 pub use error::{Error, Warning};
 pub use hdu::{Compression, Hdu, HduKind};
-pub use header::{Header, Value};
+pub use header::{is_standard_keyword, Card, CardKind, Header, Value};
 pub use image::{Image, OutputType, PixelData, ReadOptions, Scaling};
 pub use region::Region;
 pub use table::{
@@ -53,3 +53,5 @@ mod partial_tests;
 mod robustness;
 #[cfg(test)]
 mod table_tests;
+#[cfg(test)]
+mod header_tests;

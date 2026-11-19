@@ -25,6 +25,9 @@ fn exercise(bytes: Vec<u8>) {
         if let Ok(doc) = Document::from_bytes(bytes.clone(), &ParseOptions::new(compliance)) {
             for i in 0..doc.hdus().len() + 1 {
                 let _ = doc.read_image(i, &ReadOptions::default());
+                if let Ok(header) = doc.header(i) {
+                    let _ = header.to_blocks();
+                }
                 if let Ok(table) = doc.read_table(i) {
                     for c in 1..=table.columns.len() {
                         let _ = table.column(
@@ -158,6 +161,8 @@ fn mutated_tables_never_panic() {
         "tables/events.fits",
         "tables/columns.fits",
         "tables/ascii.fits",
+        "fits/header-conventions.fits",
+        "fits/arc001.fts",
     ]
     .iter()
     .enumerate()

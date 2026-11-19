@@ -218,7 +218,7 @@ pub fn bin_events(table: &Table, opts: &BinOptions) -> Result<BinnedImage, Error
         bin,
     );
 
-    let mut cards = table.header.cards().to_vec();
+    let mut cards = table.header.raw_cards().to_vec();
     let num = |v: f64| CardValue::Number(v);
     set_card(
         &mut cards,
@@ -272,6 +272,10 @@ fn js_value_number(v: &Value) -> f64 {
         Value::Int(i) => *i as f64,
         Value::Float(f) => *f,
         Value::String(s) => js_number(s),
+        // Before spec 4 these were a number and strings.
+        Value::BigInt(_) => v.as_f64().unwrap_or(f64::NAN),
+        Value::Complex(..) => js_number(&v.to_text()),
+        Value::Undefined => f64::NAN,
     }
 }
 
@@ -338,6 +342,8 @@ impl From<&Value> for CardValue {
             Value::Int(i) => CardValue::Number(*i as f64),
             Value::Float(f) => CardValue::Number(*f),
             Value::String(s) => CardValue::Text(s.clone()),
+            Value::BigInt(_) => CardValue::Number(v.as_f64().unwrap_or(f64::NAN)),
+            Value::Complex(..) | Value::Undefined => CardValue::Text(v.to_text()),
         }
     }
 }

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use crate::error::{Error, Warning};
 use crate::hdu::{Hdu, HduKind};
-use crate::header::{Header, Value};
+use crate::header::{self as hdr, Card, Header, Value};
 use crate::image::{Image, OutputType, PixelData, ReadOptions, Scaling};
 use crate::pixels::{self, Mode, Out, Pixels};
 use crate::region::{update_header, Selection};
@@ -18,8 +18,12 @@ use crate::{FITS_BLOCK_SIZE, FITS_CARD_SIZE, VALID_BITPIX};
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedHdu {
     pub(crate) index: usize,
+    /// Flat keyword map (first value of each keyword).
     pub(crate) header: BTreeMap<String, Value>,
+    /// Raw 80-character lines, `END` included.
     pub(crate) cards: Vec<String>,
+    /// Parsed cards, in file order.
+    pub(crate) records: Vec<Card>,
     pub(crate) data_offset: usize,
     pub(crate) data_length: usize,
     pub(crate) extname: Option<String>,
@@ -33,12 +37,17 @@ pub(crate) struct ParsedHdu {
 }
 
 impl ParsedHdu {
+    /// The header as found in the file.
+    pub(crate) fn full_header(&self) -> Header {
+        Header::from_cards(self.records.clone(), self.cards.clone())
+    }
+
     pub(crate) fn to_hdu(&self) -> Hdu {
         if let Some(info) = &self.tiled {
             return Hdu {
                 index: self.index,
                 kind: HduKind::CompressedImage,
-                header: Header::new(self.header.clone(), self.cards.clone()),
+                header: self.full_header(),
                 extname: self.extname.clone(),
                 xtension: self.xtension.clone(),
                 bitpix: Some(info.zbitpix),
@@ -61,7 +70,7 @@ impl ParsedHdu {
         Hdu {
             index: self.index,
             kind,
-            header: Header::new(self.header.clone(), self.cards.clone()),
+            header: self.full_header(),
             extname: self.extname.clone(),
             xtension: self.xtension.clone(),
             bitpix: self.bitpix,
@@ -74,43 +83,15 @@ impl ParsedHdu {
     }
 }
 
-/// Header values from cards. `HISTORY` and `COMMENT` cards are kept under
-/// numbered keys (`HISTORY__0`, ...).
-#[derive(Default)]
-pub(crate) struct HeaderBuilder {
-    pub(crate) values: BTreeMap<String, Value>,
-    history: usize,
-    comment: usize,
-}
+/// Parsed cards, their flat keyword map, and the warnings.
+pub(crate) type ParsedHeader = (Vec<Card>, BTreeMap<String, Value>, Vec<Warning>);
 
-impl HeaderBuilder {
-    /// Adds one card. Keyword, indicator and value areas are decoded
-    /// separately: a lossy decode can widen invalid bytes, so offsets into a
-    /// decoded card are not card columns.
-    pub(crate) fn push(&mut self, card: &[u8]) {
-        let area = |from: usize, to: usize| String::from_utf8_lossy(card.get(from..to.min(card.len())).unwrap_or(&[])).into_owned();
-        let keyword = area(0, 8).trim().to_string();
-        if keyword.is_empty() || keyword == "END" {
-            return;
-        }
-        if card.get(8) == Some(&b'=') && card.get(9) == Some(&b' ') {
-            if let Some(value) = parse_card_value(&area(10, card.len())) {
-                self.values.insert(keyword, value);
-            }
-        } else if keyword == "HISTORY" {
-            self.values.insert(
-                format!("HISTORY__{}", self.history),
-                Value::String(area(8, card.len()).trim().to_string()),
-            );
-            self.history += 1;
-        } else if keyword == "COMMENT" {
-            self.values.insert(
-                format!("COMMENT__{}", self.comment),
-                Value::String(area(8, card.len()).trim().to_string()),
-            );
-            self.comment += 1;
-        }
-    }
+/// Parses header lines into cards and their flat keyword map.
+pub(crate) fn parse_header(lines: &[&[u8]], hdu: usize, strict: bool) -> Result<ParsedHeader, Error> {
+    let (records, warnings) = hdr::parse_cards(lines, hdu, strict)?;
+    let values = Header::from_cards(records, Vec::new());
+    let map = values.values().clone();
+    Ok((values.cards().to_vec(), map, warnings))
 }
 
 fn fits_error(hdu: usize, reason: impl Into<String>) -> Error {
@@ -124,14 +105,14 @@ fn overflow(hdu: usize, what: &str) -> Error {
     fits_error(hdu, format!("{} overflow", what))
 }
 
-pub(crate) fn parse_hdus(bytes: &[u8], strict: bool) -> Result<Vec<ParsedHdu>, Error> {
+pub(crate) fn parse_hdus(bytes: &[u8], strict: bool) -> Result<(Vec<ParsedHdu>, Vec<Warning>), Error> {
     let mut hdus: Vec<ParsedHdu> = Vec::new();
+    let mut all_warnings: Vec<Warning> = Vec::new();
     let mut offset = 0usize;
     let mut index = 0usize;
 
     while offset < bytes.len() {
         let header_start = offset;
-        let mut builder = HeaderBuilder::default();
         let mut cards: Vec<String> = Vec::new();
 
         loop {
@@ -149,9 +130,10 @@ pub(crate) fn parse_hdus(bytes: &[u8], strict: bool) -> Result<Vec<ParsedHdu>, E
             if card_bytes.starts_with(b"END     ") {
                 break;
             }
-            builder.push(card_bytes);
         }
-        let header = builder.values;
+        let lines: Vec<&[u8]> = bytes[header_start..offset].chunks(FITS_CARD_SIZE).collect();
+        let (records, header, warnings) = parse_header(&lines, index, strict)?;
+        all_warnings.extend(warnings);
         let header_len = offset - header_start;
         let header_pad = padding_len(header_len);
 
@@ -251,6 +233,7 @@ pub(crate) fn parse_hdus(bytes: &[u8], strict: bool) -> Result<Vec<ParsedHdu>, E
             index,
             header,
             cards,
+            records,
             data_offset,
             data_length,
             extname,
@@ -269,7 +252,7 @@ pub(crate) fn parse_hdus(bytes: &[u8], strict: bool) -> Result<Vec<ParsedHdu>, E
         return Err(Error::InvalidArgument("no HDUs were found in FITS payload".to_string()));
     }
 
-    Ok(hdus)
+    Ok((hdus, all_warnings))
 }
 
 pub(crate) fn decode_image_hdu(
@@ -339,13 +322,14 @@ pub(crate) fn decode_image_hdu(
     let blank = resolve_blank(hdu.index, &hdu.header, bitpix, strict, &mut warnings)?;
 
     let n = selection.len();
+    let unsigned64 = bitpix == 64 && unsigned_convention(bitpix, bzero, bscale, &hdu.cards);
     let (data, stats, scaling) = match options.output {
         OutputType::F32 => {
-            let p = physical::<f32>(raw, bitpix, n, blank, bzero, bscale);
+            let p = physical::<f32>(raw, bitpix, n, blank, bzero, bscale, unsigned64);
             (PixelData::F32(p.data), (p.min, p.max, p.nan_count, p.blank_count), None)
         }
         OutputType::F64 => {
-            let p = physical::<f64>(raw, bitpix, n, blank, bzero, bscale);
+            let p = physical::<f64>(raw, bitpix, n, blank, bzero, bscale, unsigned64);
             (PixelData::F64(p.data), (p.min, p.max, p.nan_count, p.blank_count), None)
         }
         OutputType::Native => {
@@ -355,7 +339,7 @@ pub(crate) fn decode_image_hdu(
     };
     let (min, max, nan_count, blank_count) = stats;
 
-    let mut header = Header::new(hdu.header.clone(), hdu.cards.clone());
+    let mut header = hdu.full_header();
     match options.output {
         OutputType::F32 => {
             // Unchanged since 0.1: what JS9 receives (it never re-applies
@@ -398,9 +382,35 @@ pub(crate) fn decode_image_hdu(
 /// Physical values, `BLANK` -> NaN: one loop per BITPIX, dispatched once
 /// (spec 9). The BLANK test needs the raw stored integer, before BZERO /
 /// BSCALE. `as_chunks` yields fixed-size arrays: no per-pixel bounds checks.
-fn physical<E: Out>(raw: &[u8], bitpix: i32, n: usize, blank: Option<i64>, bzero: f64, bscale: f64) -> Pixels<E> {
+fn physical<E: Out>(
+    raw: &[u8],
+    bitpix: i32,
+    n: usize,
+    blank: Option<i64>,
+    bzero: f64,
+    bscale: f64,
+    unsigned64: bool,
+) -> Pixels<E> {
     let mode = Mode::new(bzero, bscale, matches!(bitpix, 8 | 16 | 32));
     match bitpix {
+        // Unsigned 64-bit convention: stored + 2^63 computed exactly (as
+        // cfitsio does), then rounded once. In f64, stored and BZERO would
+        // each be rounded first (-2^63 + 1 + 2^63 gave 0).
+        64 if unsigned64 => {
+            let stored = raw.as_chunks::<8>().0.iter().map(|&c| i64::from_be_bytes(c));
+            let values = stored.map(|v| {
+                if Some(v) == blank {
+                    f64::NAN
+                } else {
+                    ((v ^ i64::MIN) as u64) as f64
+                }
+            });
+            // Stored integers are never NaN: every NaN is a BLANK pixel.
+            let mut p = pixels::floats(values, n, None);
+            p.blank_count = p.nan_count;
+            p.nan_count = 0;
+            p
+        }
         8 => pixels::integers(raw.iter().map(|&b| b as i64), n, blank, mode),
         16 => match (mode, blank) {
             (Mode::Offset(offset), None) if offset.abs() <= pixels::I16_OFFSET_LIMIT => {
@@ -608,67 +618,6 @@ pub(crate) fn resolve_blank(
     Ok(Some(blank))
 }
 
-fn parse_card_value(raw: &str) -> Option<Value> {
-    let trimmed = raw.trim_start();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    if trimmed.starts_with('\'') {
-        return Some(Value::String(parse_quoted_string(trimmed)));
-    }
-
-    let value_raw = split_value_and_comment(trimmed).trim();
-    if value_raw.is_empty() {
-        return None;
-    }
-
-    if value_raw == "T" {
-        return Some(Value::Bool(true));
-    }
-
-    if value_raw == "F" {
-        return Some(Value::Bool(false));
-    }
-
-    if let Ok(v) = value_raw.parse::<i64>() {
-        return Some(Value::Int(v));
-    }
-
-    let normalized = value_raw.replace(['D', 'd'], "E");
-    if let Ok(v) = normalized.parse::<f64>() {
-        return Some(Value::Float(v));
-    }
-
-    Some(Value::String(value_raw.to_string()))
-}
-
-fn parse_quoted_string(raw: &str) -> String {
-    let mut out = String::new();
-    let mut chars = raw.chars().skip(1).peekable();
-
-    while let Some(c) = chars.next() {
-        if c == '\'' {
-            if chars.peek() == Some(&'\'') {
-                out.push('\'');
-                chars.next();
-                continue;
-            }
-            break;
-        }
-        out.push(c);
-    }
-
-    out.trim_end().to_string()
-}
-
-fn split_value_and_comment(raw: &str) -> &str {
-    match raw.find('/') {
-        Some(pos) => &raw[..pos],
-        None => raw,
-    }
-}
-
 fn is_image_hdu(index: usize, xtension: Option<&str>, bitpix: Option<i32>, naxis: Option<i32>) -> bool {
     if !bitpix.map(|b| VALID_BITPIX.contains(&b)).unwrap_or(false) {
         return false;
@@ -805,7 +754,7 @@ mod tests {
     }
 
     fn decode(fits: &[u8], strict: bool) -> Result<Image, Error> {
-        let hdus = parse_hdus(fits, strict)?;
+        let (hdus, _) = parse_hdus(fits, strict)?;
         decode_image_hdu(fits, &hdus[0], strict, &ReadOptions::default())
     }
 
@@ -941,7 +890,7 @@ mod tests {
     #[test]
     fn parse_summary_and_decode_simple_i16() {
         let fits = make_fits(16, 2, 2, &[], &i16_payload(&[1, 2, 3, 4]));
-        let hdus = parse_hdus(&fits, true).expect("parse");
+        let (hdus, _) = parse_hdus(&fits, true).expect("parse");
         assert_eq!(hdus.len(), 1);
         assert_eq!((hdus[0].bitpix, hdus[0].naxis), (Some(16), Some(2)));
         assert_eq!(hdus[0].axes, vec![2, 2]);
@@ -957,7 +906,7 @@ mod tests {
     // ---------------------------------------------------------- spec 3
 
     fn read(fits: &[u8], output: OutputType) -> Image {
-        let hdus = parse_hdus(fits, true).expect("parse");
+        let (hdus, _) = parse_hdus(fits, true).expect("parse");
         decode_image_hdu(fits, &hdus[0], true, &ReadOptions::output(output)).expect("decode")
     }
 

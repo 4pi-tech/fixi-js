@@ -190,6 +190,22 @@ interface FixiColumnInfo {
   max: number | null;
 }
 
+/** One card of `Fixi.getHeader`. */
+interface FixiHeaderCard {
+  /** `NAXIS1`, `ESO DET CHIP NAME` (HIERARCH), `HISTORY`, `""` for a blank keyword. */
+  keyword: string;
+  kind: "value" | "commentary" | "hierarch";
+  /**
+   * The value: boolean, number, string (also the exact text of an integer
+   * beyond 64 bits), `[re, im]` for a complex value; `null` for an undefined
+   * value and for commentary cards.
+   */
+  value: boolean | number | string | [number, number] | null;
+  valueType: "logical" | "integer" | "biginteger" | "real" | "complex" | "string" | "undefined" | null;
+  /** The comment, or the text of a commentary card. */
+  comment: string | null;
+}
+
 /** Result of `Fixi.readTable`. */
 interface FixiTableInfo {
   hdu: number;

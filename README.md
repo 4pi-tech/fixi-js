@@ -26,6 +26,10 @@ for JS9 integration.
   (`Fixi.readImage`, `OutputType` in Rust); the JS9 path keeps receiving
   `Float32Array`, unchanged. `computeZscale` / `computeStarMetrics` keep a
   `Float64Array` in double precision.
+- Headers are an ordered list of cards (`Fixi.getHeader`,
+  `Document::header`): comments kept, `CONTINUE` long strings joined,
+  `HIERARCH` (ESO) keywords read, integers beyond 64 bits and complex values
+  kept exactly. Headers re-render byte for byte.
 - Binary and ASCII tables are read in Rust (`Fixi.readTable` /
   `Fixi.readColumn`, `Document::read_table`); event lists are binned there
   too, with filters parsed by a small expression language (no `eval`).
@@ -133,6 +137,14 @@ Global/browser object and CommonJS export: `Fixi`
   `stride: [...]` and `thumbnail: maxSide` read part of the image: only the
   needed bytes, or tiles of a compressed image, are decoded, and the
   returned header's `NAXISn`, WCS and `LTV` / `LTM` describe that part.
+- `Fixi.getHeader(source, hduIndex)`: the header cards in file order,
+  `[{ keyword, kind, value, valueType, comment }]`. `kind` is `value`,
+  `hierarch` (keyword without the `HIERARCH` prefix, e.g.
+  `"ESO DET CHIP NAME"`) or `commentary` (`HISTORY`, `COMMENT`, blank;
+  text in `comment`). `CONTINUE` strings are joined. `valueType`:
+  `logical`, `integer`, `biginteger` (value is the exact text), `real`,
+  `complex` (`[re, im]`), `string`, `undefined`. For a tile-compressed
+  image, the image's header.
 - `Fixi.readTable(source, hduIndex)`: a table's kind, row count and
   columns (name, `TFORM`, repeat, `TDIM`, unit, scaling, `TNULL`, ...).
 - `Fixi.readColumn(source, hduIndex, column, { start, end, scaling })`: one

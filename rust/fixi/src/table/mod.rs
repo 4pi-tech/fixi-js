@@ -394,7 +394,7 @@ impl<'a> Table<'a> {
             nrows,
             row_width,
             columns,
-            header: Header::new(h.clone(), hdu.cards.clone()),
+            header: hdu.full_header(),
             warnings,
             rows: &data[..table_len],
             binary,

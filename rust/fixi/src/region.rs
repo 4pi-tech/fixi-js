@@ -218,7 +218,7 @@ pub(crate) fn update_header(header: &mut Header, sel: &Selection) {
     let shift = |d: usize, p: f64| (p - sel.start[d] as f64 - 1.0) / sel.step[d] as f64 + 1.0;
     let number = |v: &Value| v.as_f64();
 
-    let keys: Vec<String> = header.iter().map(|(k, _)| k.to_string()).collect();
+    let keys: Vec<String> = header.values().keys().cloned().collect();
     // WCS alternates ("", "A".."Z") that have a CD matrix.
     let mut cd_alternates = std::collections::BTreeSet::new();
     for key in &keys {

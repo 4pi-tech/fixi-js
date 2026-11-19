@@ -20,8 +20,10 @@ function stripWarningHdu(warnings) {
   return warnings.map(({ hdu, ...rest }) => rest);
 }
 
-// Fields added since fixi 0.8: summary.warnings, warnings[].hdu, and
-// (0.13, spec 3) meta.dtype, always "float32" on this path.
+// Fields added since fixi 0.8: summary.warnings, warnings[].hdu,
+// (0.13, spec 3) meta.dtype, always "float32" on this path, and (0.16,
+// spec 4) header keys of HIERARCH cards ("ESO DET BITS"), which were not
+// parsed before. Only keys named by a HIERARCH card are dropped.
 // api_version is the binding version and changes by design.
 function stripAdditive(json, kind) {
   const out = JSON.parse(JSON.stringify(json));
@@ -33,6 +35,13 @@ function stripAdditive(json, kind) {
   if (kind === "meta") {
     if (out.dtype !== "float32") throw new Error(`JS9 path returned dtype ${out.dtype}`);
     delete out.dtype;
+    for (const card of out.cards || []) {
+      if (!card.startsWith("HIERARCH ")) continue;
+      const eq = card.indexOf("=");
+      if (eq < 0) continue;
+      const key = card.slice(9, eq).trim().split(/\s+/).join(" ");
+      if (key) delete out.header[key];
+    }
   }
   return out;
 }

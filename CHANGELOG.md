@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.16.0
+
+Ordered header model, `CONTINUE`, `HIERARCH` (spec 4).
+
+- `Header` keeps every card in file order (`Header::cards` / `iter`):
+  keyword, kind (value, commentary, `HIERARCH`, `END`), value, comment and
+  the 80-character line(s) it came from. `get` (first occurrence, as
+  cfitsio, case-insensitive), `get_all`, `get_i64` / `get_f64` / `get_str` /
+  `get_bool`, `history()`, `comments()`. `Document::header(index)` gives an
+  HDU's header (for a tile-compressed image, the image header it holds).
+- Parsing follows FITS 4.0 §4: the comment starts at the first `/` outside
+  the quotes; `''` inside strings; `D` exponents; values beyond `i64` kept
+  exactly (`Value::BigInt`, e.g. `BZERO = 9223372036854775808`); complex
+  values (`Value::Complex`); `KEY =` alone is `Value::Undefined`.
+- `CONTINUE` long strings are joined (the card keeps all its lines and the
+  last comment). `HIERARCH` cards are read: `HIERARCH ESO DET CHIP NAME =
+  'CCD-44'` is the keyword `ESO DET CHIP NAME`.
+- A value keyword repeated in a header: the first value wins (it was the
+  last) and a `duplicate_keyword` warning is emitted. Invalid keyword
+  characters and non-ASCII bytes are errors in strict mode, warnings in
+  compat mode (non-ASCII bytes become `?`). A stray `CONTINUE` is a
+  commentary card with an `orphan_continue` warning.
+- `Header::to_blocks()` renders the cards as header blocks; for every
+  fixture it reproduces the file's header bytes exactly (prepares FITS
+  writing, spec 8). `Card::new` formats a value card (fixed format,
+  `HIERARCH` for long keywords, `CONTINUE` for long strings);
+  `insert` / `remove` keep the cards and the keyword map in step.
+- JS9 path: the `header` object keeps its shape. New: `HIERARCH` keys under
+  their name (`"ESO DET CHIP NAME"`), joined `CONTINUE` strings instead of
+  the first piece, complex values as `[re, im]`. `card` / `cards` are the
+  file's lines, unchanged.
+- WASM: `fixi_doc_header` (JSON). TypeScript: `Fixi.getHeader(source, hdu)`
+  returns `[{ keyword, kind, value, valueType, comment }]` (a big integer as
+  its exact text, complex as `[re, im]`).
+- API changes for Rust users: `Header::cards()` now returns the parsed
+  cards (the file's lines are `raw_cards()`), `Header::iter()` iterates
+  cards (the keyword map is `values()`), `Value` has three new variants.
+- Fix: a `BITPIX = 64` image under the unsigned convention (`BZERO =
+  2^63`) read as `f32` / `f64` added `BZERO` in floating point after
+  rounding the stored value, so small values were wrong (stored
+  `-2^63 + 1` gave 0, not 1). The sum is now exact, then rounded once,
+  as in cfitsio. Found by the new fixture's cfitsio cross-check.
+- Tests: every rule on synthetic cards; a new fixture
+  (`fits/header-conventions.fits`: `CONTINUE` over three cards, complex,
+  undefined, `BZERO` 2^63 on a 64-bit image, `HIERARCH` with and without
+  blanks around `=`) and the ESO header of `fits/arc001.fts`; byte-for-byte
+  header round trip on every fixture; cfitsio reads the same value and
+  comment for all 1592 keywords of the fixtures (154 `HIERARCH`, `CONTINUE`
+  included); mutated headers never panic. The JSON snapshot test now
+  allows the new `HIERARCH` keys, and nothing else.
+
 ## 0.15.0
 
 Binary and ASCII tables in Rust (spec 5). The TypeScript table parser and

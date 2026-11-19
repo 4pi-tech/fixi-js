@@ -63,6 +63,7 @@ namespace FixiWasmRuntime {
       errOut: number
     ): number;
     fixi_doc_read_table(doc: number, index: number, errOut: number): number;
+    fixi_doc_header(doc: number, index: number, errOut: number): number;
     fixi_doc_read_column(doc: number, index: number, optsPtr: number, optsLen: number, errOut: number): number;
     fixi_doc_bin_table(doc: number, index: number, optsPtr: number, optsLen: number, errOut: number): number;
     fixi_blob_meta(blob: number): number;
@@ -611,6 +612,12 @@ namespace FixiWasmRuntime {
         img = exports.fixi_doc_read_image(this.live(), index, 0, 0, err);
       }
       return new WasmImage(check(img, "unknown FITS extraction error"));
+    }
+
+    /** Header cards of HDU `index`, in file order (JSON). */
+    headerJson(index: number): string {
+      const buf = check(currentExports().fixi_doc_header(this.live(), index, errOut()), "unknown header error");
+      return takeBuffer(buf);
     }
 
     /** Layout of the table in HDU `index` (JSON). */

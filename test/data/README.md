@@ -74,3 +74,15 @@ All fixtures were copied from local source files under:
   from 0.14.0.
   `test/table-golden.test.js` compares the Rust binning against it. It is a
   record of the old behaviour: do not regenerate it from a newer build.
+- `fits/header-conventions.fits`: synthetic 3 x 1 `BITPIX = 64` image with
+  `BZERO = 9223372036854775808` (pixels 0, 1, 2^64 - 1 under the unsigned
+  convention) whose header exercises spec 4: a long string over three
+  `CONTINUE` cards, a complex value, an undefined value, quotes and slashes
+  in a string, a `D` exponent, `HIERARCH` cards with and without blanks
+  around `=`, `HISTORY` / `COMMENT` and a blank card. Written by
+  `node test/data/scripts/make-header-fixture.js`; passes `fitsverify`.
+  `fits/arc001.fts` serves as the real ESO (`HIERARCH`) header.
+
+| File | Size (bytes) | SHA256 |
+|---|---:|---|
+| `fits/header-conventions.fits` | 5760 | `1bb51a0c0081a0b714704da130077ecdc95bbcfd8e5822b0cb06a03fd9ef7020` |

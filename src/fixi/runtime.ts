@@ -82,6 +82,22 @@ namespace FixiRuntime {
       );
     };
 
+    /**
+     * Header cards of an HDU in file order: `{keyword, kind, value,
+     * valueType, comment}`. `CONTINUE` strings are joined, `HIERARCH`
+     * keywords named without the prefix (`"ESO DET CHIP NAME"`). For a
+     * tile-compressed image, the header of the image it holds.
+     */
+    Fixi.getHeader = function getHeader(
+      source: any,
+      hduIndex: number,
+      options?: FixiInitOptions
+    ): Promise<FixiHeaderCard[]> {
+      const strict =
+        FixiCore.normalizeComplianceMode(Fixi, options && options.fitsCompliance) === Fixi.COMPLIANCE_MODES.STRICT;
+      return FixiWasmRuntime.init(options).then(() => FixiRustAdapterHdu.getHeader(source, hduIndex || 0, strict));
+    };
+
     /** Columns of a table HDU (BINTABLE or ASCII TABLE): `{nrows, columns}`. */
     Fixi.readTable = function readTable(source: any, hduIndex: number, options?: FixiInitOptions): Promise<FixiTableInfo> {
       const strict =
