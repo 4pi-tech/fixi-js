@@ -192,6 +192,18 @@ impl Header {
         Self { cards, values, raw }
     }
 
+    /// Parses card lines (shorter lines are padded to 80 characters) up to
+    /// `END`, in compat mode: invalid keywords and non-ASCII characters are
+    /// kept (the latter as `?`) and reported in the warnings.
+    pub fn parse(lines: &[&str]) -> (Header, Vec<Warning>) {
+        let padded: Vec<String> = lines.iter().map(|l| pad80(l)).collect();
+        let bytes: Vec<&[u8]> = padded.iter().map(|l| l.as_bytes()).collect();
+        // Compat mode never fails.
+        let (cards, warnings) = parse_cards(&bytes, 0, false).unwrap_or_default();
+        let raw = cards.iter().flat_map(|c| c.raw.iter().cloned()).collect();
+        (Header::from_cards(cards, raw), warnings)
+    }
+
     /// First value of a keyword (cfitsio behaviour), case-insensitive.
     /// `HIERARCH` keywords are looked up by their normalised name
     /// (`"ESO DET CHIP NAME"`). An undefined value (`KEY =`) is `None`;

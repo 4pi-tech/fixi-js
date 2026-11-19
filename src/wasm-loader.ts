@@ -70,6 +70,17 @@ namespace FixiWasmRuntime {
     fixi_blob_data_ptr(blob: number): number;
     fixi_blob_data_bytes(blob: number): number;
     fixi_blob_free(blob: number): number;
+    fixi_writer_new(): number;
+    fixi_writer_add(
+      writer: number,
+      optsPtr: number,
+      optsLen: number,
+      dataPtr: number,
+      dataLen: number,
+      errOut: number
+    ): number;
+    fixi_writer_finish(writer: number, errOut: number): number;
+    fixi_writer_free(writer: number): number;
     fixi_buf_ptr(buf: number): number;
     fixi_buf_len(buf: number): number;
     fixi_buf_free(buf: number): number;
@@ -661,6 +672,46 @@ namespace FixiWasmRuntime {
       currentExports().fixi_doc_close(this.handle);
       this.handle = 0;
       counters.documentsClosed += 1;
+    }
+  }
+
+  /** One HDU for `writeFits`: JSON options and the pixels' bytes. */
+  export interface WriteHduRequest {
+    opts: any;
+    /** Little-endian bytes of `opts.dtype`; absent for an empty primary. */
+    data?: Uint8Array;
+  }
+
+  /** Writes a FITS file (spec 8): the bytes and the writer's warnings. */
+  export function writeFits(hdus: WriteHduRequest[]): { bytes: Uint8Array; warnings: FixiWarning[] } {
+    const exports = currentExports();
+    const writer = check(exports.fixi_writer_new(), "cannot create a FITS writer");
+    try {
+      for (const hdu of hdus) {
+        const json = new TextEncoder().encode(JSON.stringify(hdu.opts || {}));
+        const data = hdu.data || new Uint8Array(0);
+        const optsPtr = exports.fixi_alloc(json.length);
+        const dataPtr = data.length ? exports.fixi_alloc(data.length) : 0;
+        try {
+          new Uint8Array(exports.memory.buffer, optsPtr, json.length).set(json);
+          if (dataPtr) {
+            new Uint8Array(exports.memory.buffer, dataPtr, data.length).set(data);
+          }
+          check(
+            exports.fixi_writer_add(writer, optsPtr, json.length, dataPtr, data.length, errOut()),
+            "unknown FITS writing error"
+          );
+        } finally {
+          exports.fixi_dealloc(optsPtr, json.length);
+          if (dataPtr) {
+            exports.fixi_dealloc(dataPtr, data.length);
+          }
+        }
+      }
+      const blob = takeBlob(check(exports.fixi_writer_finish(writer, errOut()), "unknown FITS writing error"));
+      return { bytes: blob.bytes, warnings: blob.meta.warnings || [] };
+    } finally {
+      exports.fixi_writer_free(writer);
     }
   }
 

@@ -15,6 +15,7 @@
     "src/types.ts",
     "src/fits-table.ts",
     "src/wasm-loader.ts",
+    "src/fits-writer.ts",
     "src/wcs-lite.ts",
     "src/rust-adapter-shared.ts",
     "src/rust-adapter-vfs.ts",

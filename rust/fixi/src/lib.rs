@@ -22,6 +22,7 @@ mod image;
 mod pixels;
 mod region;
 pub mod table;
+pub mod write;
 #[cfg(feature = "xisf")]
 mod xisf;
 
@@ -35,6 +36,7 @@ pub use hdu::{Compression, Hdu, HduKind};
 pub use header::{is_standard_keyword, Card, CardKind, Header, Value};
 pub use image::{Image, OutputType, PixelData, ReadOptions, Scaling};
 pub use region::Region;
+pub use write::{FitsWriter, WriteImageOptions};
 pub use table::{
     bin_events, BinOptions, BinnedImage, ColumnData, ColumnInfo, ColumnReadOptions, ColumnRef,
     Filter, Table, TableKind,
@@ -55,3 +57,5 @@ mod robustness;
 mod table_tests;
 #[cfg(test)]
 mod header_tests;
+#[cfg(test)]
+mod write_tests;

@@ -190,6 +190,44 @@ interface FixiColumnInfo {
   max: number | null;
 }
 
+/** One HDU of `Fixi.writeFITS`. A `Fixi.readImage` result is one too. */
+interface FixiWriteHdu {
+  /**
+   * Header: cards (`Fixi.getHeader`'s shape, `value` may be a bigint),
+   * 80-character card lines, or a flat `{ KEYWORD: value }` object
+   * (`HISTORY__n` / `COMMENT__n` become commentary cards). Structural and
+   * encoding keywords (BITPIX, NAXISn, BZERO, BSCALE, BLANK, CHECKSUM...)
+   * are set by the writer.
+   */
+  header?: FixiHeaderCard[] | Array<Partial<FixiHeaderCard> & { keyword: string }> | string[] | Record<string, any>;
+  /** Pixels, axis 1 fastest. Absent: an empty primary HDU (first HDU only). */
+  data?: FixiTypedArray | number[];
+  /** NAXIS1..n. Default: the header's NAXISn, else one axis. */
+  shape?: number[];
+  /** BITPIX to write; default from the array type (Uint16Array: 16 with BZERO 32768). */
+  bitpix?: number;
+  /**
+   * BZERO / BSCALE of an integer BITPIX. Float data converted to it:
+   * stored = round((value - bzero) / bscale). Integer data written with
+   * their own BITPIX are stored values: only declared (as a "native" read
+   * returns them). `blank` here is used when `blank` is not given.
+   */
+  scaling?: { bzero: number; bscale: number; blank?: number | null };
+  /**
+   * BLANK. Float data written to an integer BITPIX: the stored value NaN
+   * pixels get (required if there are NaNs). Integer data: the value in the
+   * data that marks undefined pixels.
+   */
+  blank?: number | bigint;
+  /** Write CHECKSUM / DATASUM (default true). */
+  checksum?: boolean;
+}
+
+interface FixiWriteOptions extends FixiInitOptions {
+  /** Receives the writer's warnings (e.g. replaced structural keywords). */
+  warnings?: FixiWarning[];
+}
+
 /** One card of `Fixi.getHeader`. */
 interface FixiHeaderCard {
   /** `NAXIS1`, `ESO DET CHIP NAME` (HIERARCH), `HISTORY`, `""` for a blank keyword. */

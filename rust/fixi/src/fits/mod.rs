@@ -1,5 +1,6 @@
 //! FITS parsing (headers, HDU layout) and image decoding.
 
+pub(crate) mod checksum;
 pub(crate) mod heap;
 pub(crate) mod tiled;
 

@@ -71,6 +71,12 @@ impl<T> Table<T> {
             .and_then(|id| self.items.get(&id))
     }
 
+    fn get_mut(&mut self, handle: i32) -> Option<&mut T> {
+        u32::try_from(handle)
+            .ok()
+            .and_then(|id| self.items.get_mut(&id))
+    }
+
     fn remove(&mut self, handle: i32) -> Option<T> {
         u32::try_from(handle)
             .ok()
@@ -134,6 +140,7 @@ pub extern "C" fn fixi_blob_free(blob: i32) -> i32 {
 }
 
 mod tables;
+mod write;
 
 fn new_buf(bytes: Vec<u8>) -> i32 {
     BUFS.with(|t| t.borrow_mut().insert(bytes))

@@ -34,12 +34,19 @@ pub enum Compliance {
 pub struct ParseOptions {
     /// Compliance mode, used for parsing and for every later read.
     pub compliance: Compliance,
+    /// Check `CHECKSUM` / `DATASUM` of every FITS HDU at parse time (a pass
+    /// over the whole file); mismatches become warnings. Default `false`;
+    /// see [`Document::verify_checksums`].
+    pub verify_checksums: bool,
 }
 
 impl ParseOptions {
     /// Options in the given compliance mode.
     pub fn new(compliance: Compliance) -> Self {
-        Self { compliance }
+        Self {
+            compliance,
+            verify_checksums: false,
+        }
     }
 
     pub(crate) fn strict(&self) -> bool {
@@ -84,14 +91,19 @@ impl Document {
         }
         let (parsed, warnings) = fits::parse_hdus(&bytes, options.strict())?;
         let hdus = parsed.iter().map(fits::ParsedHdu::to_hdu).collect();
-        Ok(Self {
+        let mut doc = Self {
             bytes,
             options: options.clone(),
             format: Format::Fits,
             hdus,
             parsed: Parsed::Fits(parsed),
             warnings,
-        })
+        };
+        if options.verify_checksums {
+            let found = doc.verify_checksums();
+            doc.warnings.extend(found);
+        }
+        Ok(doc)
     }
 
     #[cfg(feature = "xisf")]
@@ -134,6 +146,47 @@ impl Document {
     /// The whole file.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Checks the `CHECKSUM` (whole HDU) and `DATASUM` (data) keywords of
+    /// every FITS HDU that has them: one `checksum_mismatch` /
+    /// `datasum_mismatch` warning per failure, none when everything matches
+    /// or nothing is declared. XISF documents have none (their block
+    /// checksums are checked when a block is read).
+    pub fn verify_checksums(&self) -> Vec<Warning> {
+        let mut out = Vec::new();
+        let Parsed::Fits(hdus) = &self.parsed else {
+            return out;
+        };
+        for hdu in hdus {
+            let checksum = hdu.header.get("CHECKSUM").and_then(|v| v.as_str());
+            let datasum = hdu.header.get("DATASUM").map(|v| v.to_text());
+            if checksum.is_none() && datasum.is_none() {
+                continue;
+            }
+            let header_len = (hdu.cards.len() * crate::FITS_CARD_SIZE).div_ceil(crate::FITS_BLOCK_SIZE)
+                * crate::FITS_BLOCK_SIZE;
+            let data_len = hdu.data_length.div_ceil(crate::FITS_BLOCK_SIZE) * crate::FITS_BLOCK_SIZE;
+            let header = &self.bytes[hdu.data_offset - header_len..hdu.data_offset];
+            let data = &self.bytes[hdu.data_offset..hdu.data_offset + data_len];
+            let v = fits::checksum::verify(header, data, checksum, datasum.as_deref());
+            let at = Some(hdu.index);
+            if v.checksum == Some(false) {
+                out.push(Warning::new(
+                    "checksum_mismatch",
+                    at,
+                    format!("HDU {}: CHECKSUM does not match the HDU's contents", hdu.index),
+                ));
+            }
+            if v.datasum == Some(false) {
+                out.push(Warning::new(
+                    "datasum_mismatch",
+                    at,
+                    format!("HDU {}: DATASUM does not match the data", hdu.index),
+                ));
+            }
+        }
+        out
     }
 
     /// Parse-time warnings.

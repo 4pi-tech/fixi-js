@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.17.0
+
+Writing FITS (spec 8).
+
+- `FitsWriter`: a primary HDU (`add_empty_primary`, or the first
+  `add_image`) followed by any number of `IMAGE` extensions, then
+  `finish()` gives the file's bytes. `WriteImageOptions`: `bitpix`,
+  `scaling` (`BZERO`, `BSCALE`), `blank`, `checksum` (default on), `shape`
+  (default: the header's `NAXISn`, else one axis).
+- The writer sets `SIMPLE` / `XTENSION`, `BITPIX`, `NAXIS`, `NAXISn`,
+  `EXTEND`, `PCOUNT`, `GCOUNT` in the mandatory order, and `BZERO`,
+  `BSCALE`, `BLANK`, `CHECKSUM`, `DATASUM`; copies in the given header are
+  dropped (`structural_keyword_replaced` warning when `BITPIX` or the axes
+  disagree with the data). Every other card is written as it was read, in
+  order; new cards are formatted per spec 4 (fixed format, `HIERARCH`,
+  `CONTINUE` with `LONGSTRN` added). Characters outside printable ASCII
+  become `?` (`non_ascii_replaced` warning).
+- Encodings: each pixel type has its own `BITPIX`, unsigned types with the
+  standard `BZERO` (`U64`: `BZERO = 9223372036854775808`, exact). Floats
+  written to an integer `BITPIX` are rounded half away from zero after
+  `BZERO` / `BSCALE`, as cfitsio; NaN needs `blank`, and values out of range
+  are an error. Integer data written with their own `BITPIX` are stored
+  values: `scaling` and `blank` are declared, so a native read is written
+  back unchanged. NaN in float data stays IEEE NaN.
+- `CHECKSUM` / `DATASUM` per the FITS checksum convention (cfitsio's
+  encoding). On read, `Document::verify_checksums()` (or
+  `ParseOptions::verify_checksums`) reports `checksum_mismatch` /
+  `datasum_mismatch` warnings. Two fixtures have a stale `CHECKSUM`
+  (`arc001.fts`, and the hand-patched `int16.hcomp.s4.smooth.fits.fz`);
+  fitsverify agrees.
+- `Header::parse(lines)` builds a header from card lines.
+- WASM: `fixi_writer_new` / `_add` / `_finish` / `_free`. TypeScript:
+  `Fixi.writeFITS([{ header, data, shape, bitpix, scaling, blank,
+  checksum }])` returns a `Uint8Array`. `header` can be cards (the
+  `Fixi.getHeader` shape), card lines or a flat object; a `Fixi.readImage`
+  result can be passed as it is (its cards, with its current values on
+  top, so a region read keeps its sub-image WCS).
+- JSON numbers are now parsed exactly in WASM (serde_json
+  `float_roundtrip`); before, a value could come back 1 ulp off.
+- Tests: every image fixture (FITS, compressed, XISF) written and read
+  back with bit-identical pixels and the same keywords in the same order;
+  every native type, 1 x 1, empty primary with 3 extensions, `U16`, `U64`,
+  NaN with and without `BLANK`, a 200-character string, `HIERARCH`.
+  cfitsio reads the 36 written files with identical keywords and pixels and
+  validates their checksums; fitsverify finds nothing in them that it does
+  not find in their source files (34 of 36 fully clean).
+- Not done: tile-compressed output, tables (out of scope for spec 8).
+
 ## 0.16.0
 
 Ordered header model, `CONTINUE`, `HIERARCH` (spec 4).

@@ -98,6 +98,26 @@ namespace FixiRuntime {
       return FixiWasmRuntime.init(options).then(() => FixiRustAdapterHdu.getHeader(source, hduIndex || 0, strict));
     };
 
+    /**
+     * Writes a FITS file (spec 8): the first HDU is the primary one (an
+     * image, or empty when it has no `data`), the others image extensions.
+     * Returns the file's bytes; warnings go to `options.warnings` if it is
+     * an array.
+     */
+    Fixi.writeFITS = function writeFITS(hdus: FixiWriteHdu[], options?: FixiWriteOptions): Promise<Uint8Array> {
+      return FixiWasmRuntime.init(options).then(() => {
+        if (!Array.isArray(hdus) || hdus.length === 0) {
+          throw new Error("writeFITS: expected a non-empty array of HDUs");
+        }
+        const requests = hdus.map((hdu, i) => FixiFitsWriter.request(hdu, i));
+        const out = FixiWasmRuntime.writeFits(requests);
+        if (options && Array.isArray(options.warnings)) {
+          options.warnings.push(...out.warnings);
+        }
+        return out.bytes;
+      });
+    };
+
     /** Columns of a table HDU (BINTABLE or ASCII TABLE): `{nrows, columns}`. */
     Fixi.readTable = function readTable(source: any, hduIndex: number, options?: FixiInitOptions): Promise<FixiTableInfo> {
       const strict =
