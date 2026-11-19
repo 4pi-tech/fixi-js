@@ -56,6 +56,14 @@ pub fn zscale(
     Ok(ZscaleResult { z1, z2, samples })
 }
 
+/// [`zscale`] on f64 pixels ([`crate::OutputType::F64`]); zscale works in
+/// f64 internally, so nothing is converted.
+pub fn zscale_f64(data: &[f64], width: usize, height: usize, opts: &ZscaleOptions) -> Result<ZscaleResult, Error> {
+    let (z1, z2, samples) = compute_zscale_range(data, width, height, opts.contrast, opts.numsamples, opts.perline)
+        .map_err(Error::InvalidArgument)?;
+    Ok(ZscaleResult { z1, z2, samples })
+}
+
 pub(crate) fn compute_zscale_range(
     data: &[f64],
     width: usize,

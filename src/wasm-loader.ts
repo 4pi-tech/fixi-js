@@ -15,6 +15,8 @@ namespace FixiWasmRuntime {
     fixi_img_meta(img: number): number;
     fixi_img_data_ptr(img: number): number;
     fixi_img_data_len(img: number): number;
+    fixi_img_data_bytes(img: number): number;
+    fixi_img_dtype(img: number): number;
     fixi_img_free(img: number): number;
     fixi_zscale(
       ptr: number,
@@ -24,6 +26,28 @@ namespace FixiWasmRuntime {
       contrast: number,
       numsamples: number,
       perline: number,
+      errOut: number
+    ): number;
+    fixi_zscale_f64(
+      ptr: number,
+      len: number,
+      width: number,
+      height: number,
+      contrast: number,
+      numsamples: number,
+      perline: number,
+      errOut: number
+    ): number;
+    fixi_star_metrics_f64(
+      ptr: number,
+      len: number,
+      width: number,
+      height: number,
+      sigmaThreshold: number,
+      minSize: number,
+      maxSize: number,
+      maxRadius: number,
+      maxStarsReturned: number,
       errOut: number
     ): number;
     fixi_star_metrics(
@@ -351,8 +375,26 @@ namespace FixiWasmRuntime {
   }
 
   /** A decoded image kept in WASM memory; free it when done. */
+  /** `fixi_img_dtype` codes, from 1. */
+  const DTYPES = ["uint8", "int8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "float32", "float64"];
+
+  /** Typed-array constructor for each pixel dtype the core returns. */
+  const TYPED_ARRAYS: Record<string, any> = {
+    uint8: Uint8Array,
+    int8: Int8Array,
+    int16: Int16Array,
+    uint16: Uint16Array,
+    int32: Int32Array,
+    uint32: Uint32Array,
+    int64: BigInt64Array,
+    uint64: BigUint64Array,
+    float32: Float32Array,
+    float64: Float64Array
+  };
+
   export class WasmImage {
     private handle: number;
+    private dtypeCache: string | null = null;
 
     constructor(handle: number) {
       this.handle = handle;
@@ -374,31 +416,65 @@ namespace FixiWasmRuntime {
       return takeBuffer(buf);
     }
 
-    /** Pixels copied into a JS-owned array (WASM memory may grow and detach views). */
-    copyData(): Float32Array {
+    /** Element type of the pixels: `float32`, `float64`, `uint16`, ... */
+    dtype(): string {
+      if (!this.dtypeCache) {
+        const code = check(currentExports().fixi_img_dtype(this.live()), "invalid image handle");
+        this.dtypeCache = DTYPES[code - 1];
+        if (!this.dtypeCache) {
+          throw new Error(`unknown pixel type code ${code}`);
+        }
+      }
+      return this.dtypeCache;
+    }
+
+    /**
+     * Pixels copied into a JS-owned typed array of the image's dtype (WASM
+     * memory may grow and detach views): Float32Array for the default
+     * output, Float64Array, Uint16Array, BigInt64Array, ...
+     */
+    copyData(): FixiTypedArray {
       const exports = currentExports();
       const ptr = exports.fixi_img_data_ptr(this.live());
-      const len = exports.fixi_img_data_len(this.handle);
-      if (!ptr || len <= 0) {
-        return new Float32Array(0);
+      const bytes = exports.fixi_img_data_bytes(this.handle);
+      const Ctor = TYPED_ARRAYS[this.dtype()];
+      if (!Ctor) {
+        throw new Error(`unknown pixel dtype ${this.dtype()}`);
       }
-      return new Float32Array(new Float32Array(exports.memory.buffer, ptr, len));
+      if (!ptr || bytes <= 0) {
+        return new Ctor(0);
+      }
+      // A copy through a typed view of WASM memory (ptr is aligned for the
+      // type); 2-3x faster than ArrayBuffer.slice in V8.
+      const length = bytes / Ctor.BYTES_PER_ELEMENT;
+      return new Ctor(new Ctor(exports.memory.buffer, ptr, length));
+    }
+
+    // f32 and f64 pixels are analysed in place; anything else must be read
+    // with output f32 / f64 first.
+    private floatInput(): { ptr: number; len: number; wide: boolean } {
+      const exports = currentExports();
+      const dtype = this.dtype();
+      if (dtype !== "float32" && dtype !== "float64") {
+        throw new Error(`analysis needs float32 or float64 pixels, this image is ${dtype}`);
+      }
+      return {
+        ptr: exports.fixi_img_data_ptr(this.live()),
+        len: exports.fixi_img_data_len(this.handle),
+        wide: dtype === "float64"
+      };
     }
 
     /** zscale on the pixels in place, without a round trip through JS. */
     zscale(width: number, height: number, options: any): any {
-      const exports = currentExports();
-      const ptr = exports.fixi_img_data_ptr(this.live());
-      const len = exports.fixi_img_data_len(this.handle);
-      return runZscale(ptr, len, width, height, options);
+      const input = this.floatInput();
+      return runZscale(input.ptr, input.len, width, height, options, input.wide);
     }
 
     /** Star metrics on the pixels in place, without a round trip through JS. */
     starMetrics(width: number, height: number, options: any): any {
-      const exports = currentExports();
-      const ptr = exports.fixi_img_data_ptr(this.live());
-      const len = exports.fixi_img_data_len(this.handle);
-      return runStarMetrics(ptr, len, width, height, options);
+      const input = this.floatInput();
+      return runStarMetrics(input.ptr, input.len, width, height, options, input.wide);
     }
 
     free(): void {
@@ -456,16 +532,29 @@ namespace FixiWasmRuntime {
       return takeBuffer(buf);
     }
 
-    readImageHandle(index: number): WasmImage {
-      const img = check(
-        currentExports().fixi_doc_read_image(this.live(), index, 0, 0, errOut()),
-        "unknown FITS extraction error"
-      );
-      return new WasmImage(img);
+    /** `options.output`: "f32" (default), "f64" or "native". */
+    readImageHandle(index: number, options?: FixiReadImageOptions): WasmImage {
+      const exports = currentExports();
+      const output = options && options.output ? String(options.output) : "";
+      const err = errOut();
+      let img: number;
+      if (output) {
+        const json = new TextEncoder().encode(JSON.stringify({ output }));
+        const ptr = exports.fixi_alloc(json.length);
+        try {
+          new Uint8Array(exports.memory.buffer, ptr, json.length).set(json);
+          img = exports.fixi_doc_read_image(this.live(), index, ptr, json.length, err);
+        } finally {
+          exports.fixi_dealloc(ptr, json.length);
+        }
+      } else {
+        img = exports.fixi_doc_read_image(this.live(), index, 0, 0, err);
+      }
+      return new WasmImage(check(img, "unknown FITS extraction error"));
     }
 
-    readImage(index: number): { metaJson: string; image: Float32Array } {
-      const img = this.readImageHandle(index);
+    readImage(index: number, options?: FixiReadImageOptions): { metaJson: string; image: any } {
+      const img = this.readImageHandle(index, options);
       try {
         return { metaJson: img.metaJson(), image: img.copyData() };
       } finally {
@@ -514,40 +603,47 @@ namespace FixiWasmRuntime {
     }
   }
 
-  // Runs `fn` on a WASM copy of `data` as f32 (non-finite values become NaN).
-  function withFloatInput<T>(data: ArrayLike<number>, fn: (ptr: number, len: number) => T): T {
+  // Runs `fn` on a WASM copy of `data`: as f64 for a Float64Array (no
+  // precision lost), as f32 otherwise (non-finite values become NaN).
+  function withFloatInput<T>(data: ArrayLike<number>, fn: (ptr: number, len: number, wide: boolean) => T): T {
     const exports = currentExports();
     const len = Math.max(0, Math.trunc((data as any).length || 0));
+    const wide = data instanceof Float64Array;
     if (len === 0) {
-      return fn(0, 0);
+      return fn(0, 0, wide);
     }
-    const ptr = exports.fixi_alloc(len * 4);
+    const size = wide ? 8 : 4;
+    const ptr = exports.fixi_alloc(len * size);
     if (!ptr) {
       throw new Error("unable to allocate WASM input buffer");
     }
     try {
-      const view = new Float32Array(exports.memory.buffer, ptr, len);
-      if (data instanceof Float32Array) {
-        view.set(data);
+      if (wide) {
+        new Float64Array(exports.memory.buffer, ptr, len).set(data as Float64Array);
       } else {
-        for (let i = 0; i < len; i += 1) {
-          const value = Number((data as any)[i]);
-          view[i] = Number.isFinite(value) ? value : Number.NaN;
+        const view = new Float32Array(exports.memory.buffer, ptr, len);
+        if (data instanceof Float32Array) {
+          view.set(data);
+        } else {
+          for (let i = 0; i < len; i += 1) {
+            const value = Number((data as any)[i]);
+            view[i] = Number.isFinite(value) ? value : Number.NaN;
+          }
         }
       }
-      return fn(ptr, len);
+      return fn(ptr, len, wide);
     } finally {
-      exports.fixi_dealloc(ptr, len * 4);
+      exports.fixi_dealloc(ptr, len * size);
     }
   }
 
-  function runZscale(ptr: number, len: number, width: number, height: number, options: any): any {
+  function runZscale(ptr: number, len: number, width: number, height: number, options: any, wide = false): any {
     const exports = currentExports();
     const contrast = Number(options && options.contrast);
     const numsamples = Number(options && options.numsamples);
     const perline = Number(options && options.perline);
     const buf = check(
-      exports.fixi_zscale(
+      (wide ? exports.fixi_zscale_f64 : exports.fixi_zscale)(
         ptr,
         len,
         Math.max(0, Math.trunc(Number(width) || 0)),
@@ -573,12 +669,12 @@ namespace FixiWasmRuntime {
     };
   }
 
-  function runStarMetrics(ptr: number, len: number, width: number, height: number, options: any): any {
+  function runStarMetrics(ptr: number, len: number, width: number, height: number, options: any, wide = false): any {
     const exports = currentExports();
     const opts = options || {};
     const pick = (value: any, fallback: number) => (Number.isFinite(Number(value)) ? Number(value) : fallback);
     const buf = check(
-      exports.fixi_star_metrics(
+      (wide ? exports.fixi_star_metrics_f64 : exports.fixi_star_metrics)(
         ptr,
         len,
         Math.max(0, Math.trunc(Number(width) || 0)),
@@ -604,14 +700,14 @@ namespace FixiWasmRuntime {
     if (!data || typeof (data as any).length !== "number") {
       throw new Error("computeZscale() requires array-like image data");
     }
-    return withFloatInput(data, (ptr, len) => runZscale(ptr, len, width, height, options));
+    return withFloatInput(data, (ptr, len, wide) => runZscale(ptr, len, width, height, options, wide));
   }
 
   export function computeStarMetrics(data: ArrayLike<number>, width: number, height: number, options: any): any {
     if (!data || typeof (data as any).length !== "number") {
       throw new Error("computeStarMetrics() requires array-like image data");
     }
-    return withFloatInput(data, (ptr, len) => runStarMetrics(ptr, len, width, height, options));
+    return withFloatInput(data, (ptr, len, wide) => runStarMetrics(ptr, len, width, height, options, wide));
   }
 
   /** Counters for tests: documents opened / closed, bytes copied into WASM. */

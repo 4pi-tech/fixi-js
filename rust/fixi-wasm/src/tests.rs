@@ -69,7 +69,7 @@ fn open_read_close_round_trip() {
     assert_eq!(meta["header"]["FIXI_ORIG_BITPIX"], 16);
     assert_eq!(fixi_img_data_len(img), 4);
     // SAFETY: test-only; the image is alive.
-    let data = unsafe { std::slice::from_raw_parts(fixi_img_data_ptr(img), 4) };
+    let data = unsafe { std::slice::from_raw_parts(fixi_img_data_ptr(img) as *const f32, 4) };
     assert!(data[1].is_nan() && data[3] == 4.0);
 
     assert_eq!(fixi_img_free(img), 0);
@@ -176,7 +176,7 @@ fn analysis_runs_on_image_data_in_place() {
 
     let (doc, _) = open(&fits, true);
     let img = fixi_doc_read_image(doc, 0, std::ptr::null(), 0, std::ptr::null_mut());
-    let (ptr, len) = (fixi_img_data_ptr(img), fixi_img_data_len(img));
+    let (ptr, len) = (fixi_img_data_ptr(img) as *const f32, fixi_img_data_len(img));
 
     let z = take_buf(fixi_zscale(
         ptr,
@@ -238,3 +238,72 @@ fn star_metrics_json_never_has_bare_nan() {
     assert_eq!(m["hfr"]["median"], Json::Null);
     assert_eq!(m["warnings"][0]["code"], "too_few_finite_pixels");
 }
+
+fn read_with(doc: i32, opts: &str) -> Result<i32, Json> {
+    let mut err = 0u32;
+    let img = fixi_doc_read_image(doc, 0, opts.as_ptr(), opts.len(), &mut err);
+    if img > 0 {
+        Ok(img)
+    } else {
+        Err(take_buf(err as i32))
+    }
+}
+
+#[test]
+fn output_option_selects_the_pixel_type() {
+    let values: Vec<i16> = vec![i16::MIN, -1, 0, i16::MAX];
+    let (doc, _) = open(&small_fits(&["BZERO   =                32768"], &values), true);
+
+    // Default and explicit f32: unchanged metadata shape, no scaling key.
+    for opts in ["", "{}", r#"{"output":"f32"}"#] {
+        let img = read_with(doc, opts).unwrap();
+        let meta = take_buf(fixi_img_meta(img));
+        assert_eq!(meta["dtype"], "float32");
+        assert_eq!(fixi_img_dtype(img), 9);
+        assert_eq!(meta["bitpix"], -32);
+        assert!(meta.get("scaling").is_none());
+        assert_eq!(fixi_img_data_bytes(img), 16);
+        fixi_img_free(img);
+    }
+
+    let img = read_with(doc, r#"{"output":"f64"}"#).unwrap();
+    let meta = take_buf(fixi_img_meta(img));
+    assert_eq!(meta["dtype"], "float64");
+    assert_eq!(meta["bitpix"], -64);
+    assert!(meta["header"].get("BZERO").is_none());
+    assert_eq!(fixi_img_data_bytes(img), 32);
+    // SAFETY: test-only; the image is alive.
+    let data = unsafe { std::slice::from_raw_parts(fixi_img_data_ptr(img) as *const f64, 4) };
+    assert_eq!(data, &[0.0, 32767.0, 32768.0, 65535.0]);
+    let z = take_buf(fixi_zscale_f64(data.as_ptr(), 4, 4, 1, 0.25, 600, 120, std::ptr::null_mut()));
+    assert_eq!(z["algorithm"], "fixi-zscale-wasm-v1");
+    fixi_img_free(img);
+
+    let img = read_with(doc, r#"{"output":"native"}"#).unwrap();
+    let meta = take_buf(fixi_img_meta(img));
+    assert_eq!(meta["dtype"], "uint16");
+    assert_eq!(fixi_img_dtype(img), 4);
+    assert_eq!(meta["bitpix"], 16);
+    assert_eq!(meta["scaling"], Json::Null);
+    assert_eq!(meta["header"]["BZERO"], 32768);
+    // SAFETY: test-only; the image is alive.
+    let data = unsafe { std::slice::from_raw_parts(fixi_img_data_ptr(img) as *const u16, 4) };
+    assert_eq!(data, &[0, 32767, 32768, 65535]);
+    fixi_img_free(img);
+
+    for bad in [r#"{"output":"f16"}"#, r#"{"output":3}"#, "[]"] {
+        assert_eq!(read_with(doc, bad).unwrap_err()["code"], "invalid_argument", "{bad}");
+    }
+    fixi_doc_close(doc);
+
+    // Native with scaling left to apply.
+    let (doc, _) = open(&small_fits(&["BZERO   =                  0.5", "BLANK   =                   -1"], &values), true);
+    let img = read_with(doc, r#"{"output":"native"}"#).unwrap();
+    let meta = take_buf(fixi_img_meta(img));
+    assert_eq!(meta["dtype"], "int16");
+    assert_eq!(meta["scaling"], json!({ "bzero": 0.5, "bscale": 1.0, "blank": -1 }));
+    assert_eq!(meta["blankCount"], 1);
+    fixi_img_free(img);
+    fixi_doc_close(doc);
+}
+

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use fitsio::hdu::HduInfo;
 use fitsio::FitsFile;
-use fixi::{Compliance, Document, HduKind, ParseOptions, ReadOptions};
+use fixi::{Compliance, Document, HduKind, OutputType, ParseOptions, PixelData, ReadOptions};
 
 fn data_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/data")
@@ -90,6 +90,7 @@ fn cfitsio_pixels(file: &mut FitsFile, index: usize, count: usize) -> Vec<f64> {
 #[test]
 fn every_fixture_matches_cfitsio() {
     let mut images = 0;
+    let mut natives = 0;
     for path in fixtures() {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         let doc = Document::from_bytes(fixi_bytes(&path), &ParseOptions::new(Compliance::Compat))
@@ -148,7 +149,8 @@ fn every_fixture_matches_cfitsio() {
                 .as_ref()
                 .is_some_and(|c| c.quantize.is_some());
             let mut off_by_one = 0usize;
-            for (i, (&ours, &ref64)) in image.data.iter().zip(reference.iter()).enumerate() {
+            let ours32 = image.as_f32().expect("f32 output");
+            for (i, (&ours, &ref64)) in ours32.iter().zip(reference.iter()).enumerate() {
                 if ref64.is_nan() {
                     assert!(ours.is_nan(), "{at}: pixel {i}: cfitsio undefined, fixi {ours}");
                     continue;
@@ -169,9 +171,46 @@ fn every_fixture_matches_cfitsio() {
             }
             let nan_ref = reference.iter().filter(|v| v.is_nan()).count();
             assert_eq!(image.nan_count, nan_ref, "{at}: NaN count");
+
+            // Spec 3, f64: cfitsio's doubles, bit for bit (no f32 rounding).
+            // Quantized floats: the same 1-ulp FMA caveat as above, in f64.
+            let wide = doc
+                .read_image(hdu.index, &ReadOptions::output(OutputType::F64))
+                .unwrap_or_else(|e| panic!("{at} f64: {e}"));
+            let ours64 = wide.data.as_f64().expect("f64 output");
+            for (i, (&ours, &ref64)) in ours64.iter().zip(reference.iter()).enumerate() {
+                if ref64.is_nan() {
+                    assert!(ours.is_nan(), "{at} f64: pixel {i}");
+                } else if ours.to_bits() != ref64.to_bits() {
+                    let ulps = (ours.to_bits() as i64 - ref64.to_bits() as i64).abs();
+                    assert!(quantized && ulps <= 1, "{at} f64: pixel {i}: fixi {ours}, cfitsio {ref64}");
+                }
+            }
+
+            // Native: stored values; applying `scaling` gives the f64 output
+            // exactly (integers), BLANK pixels where f64 has NaN.
+            let native = doc
+                .read_image(hdu.index, &ReadOptions::output(OutputType::Native))
+                .unwrap_or_else(|e| panic!("{at} native: {e}"));
+            assert_eq!(native.data.len(), ours64.len(), "{at} native: length");
+            if !matches!(native.data, PixelData::F32(_) | PixelData::F64(_)) {
+                let stored = native.data.to_f64_vec();
+                let (bzero, bscale, blank) = native
+                    .scaling
+                    .map_or((0.0, 1.0, None), |s| (s.bzero, s.bscale, s.blank));
+                for (i, (&x, &w)) in stored.iter().zip(ours64).enumerate() {
+                    if blank == Some(x as i64) {
+                        assert!(w.is_nan(), "{at} native: blank pixel {i}");
+                    } else {
+                        assert_eq!((bzero + bscale * x).to_bits(), w.to_bits(), "{at} native: pixel {i}");
+                    }
+                }
+                natives += 1;
+            }
             images += 1;
         }
     }
     assert!(images >= 29, "only {images} images compared");
+    assert!(natives >= 10, "only {natives} integer images compared in native output");
     eprintln!("cfitsio cross-check: {images} image HDUs identical");
 }

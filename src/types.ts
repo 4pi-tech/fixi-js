@@ -142,3 +142,59 @@ interface FixiCacheEntry {
   /** Parsed documents kept in WASM memory, one per compliance mode used. */
   documents: { strict?: FixiWasmRuntime.WasmDocument; compat?: FixiWasmRuntime.WasmDocument };
 }
+
+type FixiTypedArray =
+  | Uint8Array
+  | Int8Array
+  | Int16Array
+  | Uint16Array
+  | Int32Array
+  | Uint32Array
+  | BigInt64Array
+  | BigUint64Array
+  | Float32Array
+  | Float64Array;
+
+/** Pixel representation for `Fixi.readImage` (spec 3). */
+type FixiOutputType = "f32" | "f64" | "native";
+
+interface FixiReadImageOptions extends FixiInitOptions {
+  /**
+   * "f32" (default): physical values, BLANK -> NaN, as JS9 receives them.
+   * "f64": physical values in double precision.
+   * "native": stored values in their own type (Uint16Array for the unsigned
+   * 16-bit convention, BigInt64Array for BITPIX 64, ...), unscaled, BLANK
+   * untouched; `scaling` says what is left to apply.
+   */
+  output?: FixiOutputType;
+}
+
+interface FixiScaling {
+  bzero: number;
+  bscale: number;
+  blank: number | null;
+}
+
+/** Result of `Fixi.readImage`. */
+interface FixiTypedImage {
+  index: number;
+  extname: string | null;
+  dtype: string;
+  data: FixiTypedArray;
+  /** Axis lengths, NAXIS1 first. */
+  shape: number[];
+  naxis: number;
+  bitpix: number;
+  header: Record<string, any>;
+  cards: string[];
+  /** Native output only: scaling left to apply (null when there is none). */
+  scaling?: FixiScaling | null;
+  /** Over finite, defined pixels; NaN when there is none. */
+  min: number;
+  max: number;
+  nanCount: number;
+  blankCount: number;
+  warnings: FixiWarning[];
+  compression?: FixiCompression;
+}
+

@@ -13,12 +13,17 @@
 //! Handles are never reused within a session: a stale handle is an error,
 //! never another object.
 
+// Every exported function is a C ABI entry point called from JavaScript
+// with pointers into this module's memory; they cannot be `unsafe fn`, and
+// each dereference carries its own SAFETY comment.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use fixi::{
-    Compliance, Document, Error, Format, Hdu, Header, Image, ParseOptions, ReadOptions,
-    StarMetrics, StarMetricsOptions, Value, Warning, ZscaleOptions,
+    Compliance, Document, Error, Format, Hdu, Header, Image, OutputType, ParseOptions, PixelData,
+    ReadOptions, StarMetrics, StarMetricsOptions, Value, Warning, ZscaleOptions,
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value as Json};
@@ -217,22 +222,17 @@ pub extern "C" fn fixi_doc_read_image(
                 "options pointer is null".to_string(),
             );
         }
+    }
+    let mut options = ReadOptions::default();
+    if opts_len > 0 {
         // SAFETY: the caller wrote `opts_len` bytes at `opts_ptr`.
         let raw = unsafe { std::slice::from_raw_parts(opts_ptr, opts_len) };
-        if serde_json::from_slice::<Map<String, Json>>(raw).is_err() {
-            return fail(
-                err_out,
-                ERR_INVALID_ARGUMENT,
-                "invalid_argument",
-                "options must be a JSON object".to_string(),
-            );
+        match read_options(raw) {
+            Ok(parsed) => options = parsed,
+            Err(message) => return fail(err_out, ERR_INVALID_ARGUMENT, "invalid_argument", message),
         }
     }
-    let result = DOCS.with(|t| {
-        t.borrow()
-            .get(doc)
-            .map(|doc| doc.read_image(index, &ReadOptions::default()))
-    });
+    let result = DOCS.with(|t| t.borrow().get(doc).map(|doc| doc.read_image(index, &options)));
     match result {
         None => fail(
             err_out,
@@ -243,6 +243,23 @@ pub extern "C" fn fixi_doc_read_image(
         Some(Err(error)) => fail_fixi(err_out, error),
         Some(Ok(image)) => IMAGES.with(|t| t.borrow_mut().insert(image)),
     }
+}
+
+/// `{"output": "f32" | "f64" | "native"}`; unknown fields are ignored.
+fn read_options(raw: &[u8]) -> Result<ReadOptions, String> {
+    let map: Map<String, Json> =
+        serde_json::from_slice(raw).map_err(|_| "options must be a JSON object".to_string())?;
+    let output = match map.get("output") {
+        None | Some(Json::Null) => OutputType::F32,
+        Some(Json::String(s)) => match s.as_str() {
+            "f32" => OutputType::F32,
+            "f64" => OutputType::F64,
+            "native" => OutputType::Native,
+            other => return Err(format!("unknown output '{}' (f32, f64, native)", other)),
+        },
+        Some(other) => return Err(format!("output must be a string, got {}", other)),
+    };
+    Ok(ReadOptions::output(output))
 }
 
 // ---------------------------------------------------------------- images
@@ -256,14 +273,57 @@ pub extern "C" fn fixi_img_meta(img: i32) -> i32 {
     })
 }
 
-/// Pointer to the image's `f32` pixels; null for an invalid handle. Valid
-/// until `fixi_img_free` or the next memory growth.
+/// Pointer to the image's pixels (type in the metadata's `dtype`, native
+/// endianness, aligned for it); null for an invalid handle. Valid until
+/// `fixi_img_free` or the next memory growth.
 #[no_mangle]
-pub extern "C" fn fixi_img_data_ptr(img: i32) -> *const f32 {
+pub extern "C" fn fixi_img_data_ptr(img: i32) -> *const u8 {
+    IMAGES.with(|t| t.borrow().get(img).map_or(std::ptr::null(), |i| data_ptr(&i.data)))
+}
+
+fn data_ptr(data: &PixelData) -> *const u8 {
+    match data {
+        PixelData::U8(v) => v.as_ptr(),
+        PixelData::I8(v) => v.as_ptr() as *const u8,
+        PixelData::I16(v) => v.as_ptr() as *const u8,
+        PixelData::U16(v) => v.as_ptr() as *const u8,
+        PixelData::I32(v) => v.as_ptr() as *const u8,
+        PixelData::U32(v) => v.as_ptr() as *const u8,
+        PixelData::I64(v) => v.as_ptr() as *const u8,
+        PixelData::U64(v) => v.as_ptr() as *const u8,
+        PixelData::F32(v) => v.as_ptr() as *const u8,
+        PixelData::F64(v) => v.as_ptr() as *const u8,
+    }
+}
+
+/// Pixel type code, cheaper than parsing the metadata: 1 uint8, 2 int8,
+/// 3 int16, 4 uint16, 5 int32, 6 uint32, 7 int64, 8 uint64, 9 float32,
+/// 10 float64; `ERR_INVALID_HANDLE` for an invalid handle.
+#[no_mangle]
+pub extern "C" fn fixi_img_dtype(img: i32) -> i32 {
+    IMAGES.with(|t| {
+        t.borrow().get(img).map_or(ERR_INVALID_HANDLE, |i| match i.data {
+            PixelData::U8(_) => 1,
+            PixelData::I8(_) => 2,
+            PixelData::I16(_) => 3,
+            PixelData::U16(_) => 4,
+            PixelData::I32(_) => 5,
+            PixelData::U32(_) => 6,
+            PixelData::I64(_) => 7,
+            PixelData::U64(_) => 8,
+            PixelData::F32(_) => 9,
+            PixelData::F64(_) => 10,
+        })
+    })
+}
+
+/// Size of the pixels in bytes; 0 for an invalid handle.
+#[no_mangle]
+pub extern "C" fn fixi_img_data_bytes(img: i32) -> usize {
     IMAGES.with(|t| {
         t.borrow()
             .get(img)
-            .map_or(std::ptr::null(), |i| i.data.as_ptr())
+            .map_or(0, |i| i.data.len() * i.data.sample_size())
     })
 }
 
@@ -286,7 +346,7 @@ pub extern "C" fn fixi_img_free(img: i32) -> i32 {
 
 /// Borrows `len` f32 values at `ptr`: an image's data (no copy) or a block
 /// the caller allocated and filled.
-fn pixels<'a>(ptr: *const f32, len: usize, err_out: *mut u32) -> Result<&'a [f32], i32> {
+fn pixels<'a, T>(ptr: *const T, len: usize, err_out: *mut u32) -> Result<&'a [T], i32> {
     if ptr.is_null() || len == 0 {
         return Err(fail(
             err_out,
@@ -295,16 +355,16 @@ fn pixels<'a>(ptr: *const f32, len: usize, err_out: *mut u32) -> Result<&'a [f32
             "input buffer is empty".to_string(),
         ));
     }
-    if (ptr as usize) % std::mem::align_of::<f32>() != 0 {
+    if (ptr as usize) % std::mem::align_of::<T>() != 0 {
         return Err(fail(
             err_out,
             ERR_INVALID_ARGUMENT,
             "invalid_argument",
-            "pixel pointer is not 4-byte aligned".to_string(),
+            format!("pixel pointer is not {}-byte aligned", std::mem::align_of::<T>()),
         ));
     }
     // SAFETY: non-null, aligned, and the caller guarantees `len` readable
-    // f32 values that stay untouched for the duration of the call.
+    // values that stay untouched for the duration of the call.
     Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
@@ -331,7 +391,37 @@ pub extern "C" fn fixi_zscale(
         numsamples,
         perline,
     };
-    match fixi::zscale(data, width, height, &opts) {
+    zscale_buf(fixi::zscale(data, width, height, &opts), err_out)
+}
+
+/// [`fixi_zscale`] on `len` f64 pixels (an image read with output f64).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fixi_zscale_f64(
+    data_ptr: *const f64,
+    len: usize,
+    width: usize,
+    height: usize,
+    contrast: f64,
+    numsamples: usize,
+    perline: usize,
+    err_out: *mut u32,
+) -> i32 {
+    clear(err_out);
+    let data = match pixels(data_ptr, len, err_out) {
+        Ok(data) => data,
+        Err(code) => return code,
+    };
+    let opts = ZscaleOptions {
+        contrast,
+        numsamples,
+        perline,
+    };
+    zscale_buf(fixi::zscale_f64(data, width, height, &opts), err_out)
+}
+
+fn zscale_buf(result: Result<fixi::ZscaleResult, Error>, err_out: *mut u32) -> i32 {
+    match result {
         Ok(r) => json_buf(&json!({
             "z1": num(r.z1),
             "z2": num(r.z2),
@@ -363,18 +453,54 @@ pub extern "C" fn fixi_star_metrics(
         Ok(data) => data,
         Err(code) => return code,
     };
-    let opts = StarMetricsOptions {
+    let opts = metrics_options(sigma_threshold, min_size, max_size, max_radius, max_stars_returned);
+    metrics_buf(fixi::star_metrics(data, width, height, &opts), &opts, err_out)
+}
+
+/// [`fixi_star_metrics`] on `len` f64 pixels (an image read with output
+/// f64): a large background keeps its precision.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fixi_star_metrics_f64(
+    data_ptr: *const f64,
+    len: usize,
+    width: usize,
+    height: usize,
+    sigma_threshold: f64,
+    min_size: usize,
+    max_size: usize,
+    max_radius: f64,
+    max_stars_returned: usize,
+    err_out: *mut u32,
+) -> i32 {
+    clear(err_out);
+    let data = match pixels(data_ptr, len, err_out) {
+        Ok(data) => data,
+        Err(code) => return code,
+    };
+    let opts = metrics_options(sigma_threshold, min_size, max_size, max_radius, max_stars_returned);
+    metrics_buf(fixi::star_metrics_f64(data, width, height, &opts), &opts, err_out)
+}
+
+/// Zero sizes / radius select the defaults.
+fn metrics_options(
+    sigma_threshold: f64,
+    min_size: usize,
+    max_size: usize,
+    max_radius: f64,
+    max_stars_returned: usize,
+) -> StarMetricsOptions {
+    StarMetricsOptions {
         sigma_threshold,
         min_size: min_size.max(1),
         max_size: if max_size == 0 { 1024 } else { max_size },
         max_radius: if max_radius > 0.0 { max_radius } else { 12.0 },
-        max_stars_returned: if max_stars_returned == 0 {
-            500
-        } else {
-            max_stars_returned
-        },
-    };
-    match fixi::star_metrics(data, width, height, &opts) {
+        max_stars_returned: if max_stars_returned == 0 { 500 } else { max_stars_returned },
+    }
+}
+
+fn metrics_buf(result: Result<StarMetrics, Error>, opts: &StarMetricsOptions, err_out: *mut u32) -> i32 {
+    match result {
         Ok(metrics) => json_buf(&metrics_json(&metrics, opts.max_stars_returned)),
         Err(error) => fail_fixi(err_out, error),
     }
@@ -492,7 +618,11 @@ fn image_json(image: &Image) -> Json {
     let mut out = Map::new();
     out.insert("index".into(), json!(image.index));
     out.insert("extname".into(), json!(image.extname));
-    out.insert("bitpix".into(), json!(-32));
+    // -32 for f32 output (as always), -64 for f64, the stored BITPIX for
+    // native.
+    let bitpix = image.header.get("BITPIX").and_then(Value::as_i64).unwrap_or(-32);
+    out.insert("bitpix".into(), json!(bitpix));
+    out.insert("dtype".into(), json!(image.data.dtype()));
     out.insert("naxis".into(), json!(image.naxis));
     out.insert("axes".into(), json!(image.shape));
     out.insert("dmin".into(), num(image.min));
@@ -500,6 +630,12 @@ fn image_json(image: &Image) -> Json {
     out.insert("blankCount".into(), json!(image.blank_count));
     out.insert("nanCount".into(), json!(image.nan_count));
     out.insert("warnings".into(), warnings_json(&image.warnings));
+    if image.output == OutputType::Native {
+        let scaling = image.scaling.map_or(Json::Null, |s| {
+            json!({ "bzero": num(s.bzero), "bscale": num(s.bscale), "blank": s.blank })
+        });
+        out.insert("scaling".into(), scaling);
+    }
     out.insert("header".into(), header_json(&image.header));
     out.insert("cards".into(), json!(image.header.cards()));
     if let Some(c) = &image.compression {

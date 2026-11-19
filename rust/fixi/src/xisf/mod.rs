@@ -8,8 +8,8 @@ use crate::document::Format;
 use crate::error::Error;
 use crate::hdu::{Hdu, HduKind};
 use crate::header::{Header, Value as HeaderValue};
-use crate::image::Image;
-use crate::pixels::{self, Pixels, Scaling};
+use crate::image::{Image, OutputType, PixelData, ReadOptions};
+use crate::pixels::{self, Mode, Out, Pixels};
 use crate::VALID_BITPIX;
 
 pub(crate) const XISF_SIGNATURE: &[u8; 8] = b"XISF0100";
@@ -658,6 +658,7 @@ pub(crate) fn decode_image(
     bytes: &[u8],
     parsed: &ParsedXisf,
     logical_index: usize,
+    options: &ReadOptions,
 ) -> Result<Image, Error> {
     let (image_index, channel_index) = parsed
         .resolve_logical_index(logical_index)
@@ -764,21 +765,25 @@ pub(crate) fn decode_image(
             .chunks_exact(bps)
             .skip(channel_index)
             .step_by(channels);
-        decode_samples(samples, &info, little_endian, plane_pixels)
+        decode_samples(samples, &info, little_endian, plane_pixels, options.output)
     } else {
         let start = channel_index * plane_pixels * bps;
         let samples = pixel_bytes[start..start + plane_pixels * bps].chunks_exact(bps);
-        decode_samples(samples, &info, little_endian, plane_pixels)
+        decode_samples(samples, &info, little_endian, plane_pixels, options.output)
     }
     .map_err(Error::Xisf)?;
-    let (min, max) = (pixels.min, pixels.max);
-    let image_data = pixels.data;
+    let (image_data, (min, max, nan_count)) = pixels;
 
     let extname = channel_label(&image.color_space, channels, channel_index);
 
     let mut header = image.fits_keywords.clone();
     header.insert("SIMPLE".to_string(), HeaderValue::Bool(true));
-    header.insert("BITPIX".to_string(), HeaderValue::Int(-32));
+    let bitpix = match options.output {
+        OutputType::F32 => -32,
+        OutputType::F64 => -64,
+        OutputType::Native => info.fits_bitpix,
+    };
+    header.insert("BITPIX".to_string(), HeaderValue::Int(bitpix as i64));
     header.insert("NAXIS".to_string(), HeaderValue::Int(2));
     header.insert("NAXIS1".to_string(), HeaderValue::Int(width as i64));
     header.insert("NAXIS2".to_string(), HeaderValue::Int(height as i64));
@@ -820,11 +825,13 @@ pub(crate) fn decode_image(
         format: Format::Xisf,
         naxis: 2,
         shape: vec![width, height],
+        output: options.output,
         data: image_data,
+        scaling: None,
         min,
         max,
         blank_count: 0,
-        nan_count: pixels.nan_count,
+        nan_count,
         header: Header::new(header, cards),
         properties: merged_properties(parsed, image),
         warnings: Vec::new(),
@@ -837,16 +844,40 @@ fn xisf_error(message: String) -> Error {
     Error::Xisf(message.trim_start_matches("XISF ").to_string())
 }
 
-/// Decodes XISF samples (no scaling) with one loop per sample format,
-/// dispatched once (spec 9).
+/// Decodes XISF samples (XISF has no scaling) in the representation asked
+/// for: f32 / f64, or the sample format itself for Native.
 fn decode_samples<'a>(
     samples: impl Iterator<Item = &'a [u8]>,
     info: &SampleFormatInfo,
     le: bool,
     n: usize,
-) -> Result<Pixels, String> {
+    output: OutputType,
+) -> Result<(PixelData, (f64, f64, usize)), String> {
+    fn stats<T>(p: &Pixels<T>) -> (f64, f64, usize) {
+        (p.min, p.max, p.nan_count)
+    }
+    match output {
+        OutputType::F32 => physical_samples::<f32>(samples, info, le, n).map(|p| {
+            let s = stats(&p);
+            (PixelData::F32(p.data), s)
+        }),
+        OutputType::F64 => physical_samples::<f64>(samples, info, le, n).map(|p| {
+            let s = stats(&p);
+            (PixelData::F64(p.data), s)
+        }),
+        OutputType::Native => native_samples(samples, info, le, n),
+    }
+}
+
+/// One loop per sample format, dispatched once (spec 9).
+fn physical_samples<'a, E: Out>(
+    samples: impl Iterator<Item = &'a [u8]>,
+    info: &SampleFormatInfo,
+    le: bool,
+    n: usize,
+) -> Result<Pixels<E>, String> {
     // Integers of at most 32 bits, no scaling: exact, no BLANK.
-    let id = Scaling::Offset(0);
+    let id = Mode::Offset(0);
     let a2 = |c: &[u8]| [c[0], c[1]];
     let a4 = |c: &[u8]| [c[0], c[1], c[2], c[3]];
     let a8 = |c: &[u8]| [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
@@ -865,11 +896,46 @@ fn decode_samples<'a>(
         (4, true, _, false) => Ok(pixels::f32s(samples.map(|c| f32::from_be_bytes(a4(c))), n, false)),
         (8, true, _, true) => Ok(pixels::floats(samples.map(|c| f64::from_le_bytes(a8(c))), n, None)),
         (8, true, _, false) => Ok(pixels::floats(samples.map(|c| f64::from_be_bytes(a8(c))), n, None)),
-        (size, float, _, _) => Err(format!(
-            "unsupported {} sample size: {}",
-            if float { "float" } else { "integer" },
-            size
-        )),
+        (size, float, _, _) => Err(unsupported(size, float)),
+    }
+}
+
+fn unsupported(size: usize, float: bool) -> String {
+    format!("unsupported {} sample size: {}", if float { "float" } else { "integer" }, size)
+}
+
+/// The samples in their own type ([`OutputType::Native`]).
+fn native_samples<'a>(
+    samples: impl Iterator<Item = &'a [u8]>,
+    info: &SampleFormatInfo,
+    le: bool,
+    n: usize,
+) -> Result<(PixelData, (f64, f64, usize)), String> {
+    macro_rules! typed {
+        ($variant:ident, $t:ty, $read:expr) => {{
+            let p = pixels::native(samples.map($read), n, |x: $t| x as f64, |_| false);
+            Ok((PixelData::$variant(p.data), (p.min, p.max, p.nan_count)))
+        }};
+    }
+    let a2 = |c: &[u8]| [c[0], c[1]];
+    let a4 = |c: &[u8]| [c[0], c[1], c[2], c[3]];
+    let a8 = |c: &[u8]| [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
+    match (info.bytes_per_sample, info.is_float, info.is_signed, le) {
+        (1, false, false, _) => typed!(U8, u8, |c: &[u8]| c[0]),
+        (1, false, true, _) => typed!(I8, i8, |c: &[u8]| c[0] as i8),
+        (2, false, false, true) => typed!(U16, u16, |c: &[u8]| u16::from_le_bytes(a2(c))),
+        (2, false, false, false) => typed!(U16, u16, |c: &[u8]| u16::from_be_bytes(a2(c))),
+        (2, false, true, true) => typed!(I16, i16, |c: &[u8]| i16::from_le_bytes(a2(c))),
+        (2, false, true, false) => typed!(I16, i16, |c: &[u8]| i16::from_be_bytes(a2(c))),
+        (4, false, false, true) => typed!(U32, u32, |c: &[u8]| u32::from_le_bytes(a4(c))),
+        (4, false, false, false) => typed!(U32, u32, |c: &[u8]| u32::from_be_bytes(a4(c))),
+        (4, false, true, true) => typed!(I32, i32, |c: &[u8]| i32::from_le_bytes(a4(c))),
+        (4, false, true, false) => typed!(I32, i32, |c: &[u8]| i32::from_be_bytes(a4(c))),
+        (4, true, _, true) => typed!(F32, f32, |c: &[u8]| f32::from_le_bytes(a4(c))),
+        (4, true, _, false) => typed!(F32, f32, |c: &[u8]| f32::from_be_bytes(a4(c))),
+        (8, true, _, true) => typed!(F64, f64, |c: &[u8]| f64::from_le_bytes(a8(c))),
+        (8, true, _, false) => typed!(F64, f64, |c: &[u8]| f64::from_be_bytes(a8(c))),
+        (size, float, _, _) => Err(unsupported(size, float)),
     }
 }
 
@@ -1068,10 +1134,10 @@ mod tests {
         assert_eq!(parsed.images[0].sample_format, "UInt16");
         assert_eq!(parsed.images[0].location_method, "attachment");
 
-        let decoded = decode_image(&xisf, &parsed, 0).expect("decode should succeed");
-        assert_eq!(decoded.data.len(), 4);
-        assert!((decoded.data[0] - 100.0).abs() < f32::EPSILON);
-        assert!((decoded.data[3] - 400.0).abs() < f32::EPSILON);
+        let decoded = decode_image(&xisf, &parsed, 0, &ReadOptions::default()).expect("decode should succeed");
+        assert_eq!(decoded.data.f32().len(), 4);
+        assert!((decoded.data.f32()[0] - 100.0).abs() < f32::EPSILON);
+        assert!((decoded.data.f32()[3] - 400.0).abs() < f32::EPSILON);
         assert!(meta_has(&decoded, "\"format\":\"xisf\""));
         assert!(meta_has(&decoded, "\"bitpix\":-32"));
     }
@@ -1101,9 +1167,9 @@ mod tests {
         );
 
         let parsed = parse_xisf(&xisf, true).expect("parse should succeed");
-        let decoded = decode_image(&xisf, &parsed, 0).expect("decode should succeed");
-        assert_eq!(decoded.data.len(), 16);
-        for (i, v) in decoded.data.iter().enumerate() {
+        let decoded = decode_image(&xisf, &parsed, 0, &ReadOptions::default()).expect("decode should succeed");
+        assert_eq!(decoded.data.f32().len(), 16);
+        for (i, v) in decoded.data.f32().iter().enumerate() {
             assert!((v - i as f32).abs() < f32::EPSILON);
         }
     }
@@ -1113,7 +1179,7 @@ mod tests {
         let pixels: Vec<u8> = vec![1, 2, 3, 4];
         let xisf = build_minimal_xisf("2:2", "UInt8", &pixels, None, None);
         let parsed = parse_xisf(&xisf, true).expect("parse should succeed");
-        let decoded = decode_image(&xisf, &parsed, 0).expect("decode should succeed");
+        let decoded = decode_image(&xisf, &parsed, 0, &ReadOptions::default()).expect("decode should succeed");
         assert!(meta_has(&decoded, "\"OBSERVER\":\"TEST\""));
     }
 
@@ -1140,13 +1206,13 @@ mod tests {
         assert!(summary.contains("extname: Some(\"G\")"));
         assert!(summary.contains("extname: Some(\"B\")"));
 
-        let r = decode_image(&xisf, &parsed, 0).expect("R");
-        let g = decode_image(&xisf, &parsed, 1).expect("G");
-        let b = decode_image(&xisf, &parsed, 2).expect("B");
-        assert_eq!(r.data.len(), 4);
-        assert!((r.data[0] - 10.0).abs() < f32::EPSILON);
-        assert!((g.data[0] - 20.0).abs() < f32::EPSILON);
-        assert!((b.data[3] - 33.0).abs() < f32::EPSILON);
+        let r = decode_image(&xisf, &parsed, 0, &ReadOptions::default()).expect("R");
+        let g = decode_image(&xisf, &parsed, 1, &ReadOptions::default()).expect("G");
+        let b = decode_image(&xisf, &parsed, 2, &ReadOptions::default()).expect("B");
+        assert_eq!(r.data.f32().len(), 4);
+        assert!((r.data.f32()[0] - 10.0).abs() < f32::EPSILON);
+        assert!((g.data.f32()[0] - 20.0).abs() < f32::EPSILON);
+        assert!((b.data.f32()[3] - 33.0).abs() < f32::EPSILON);
 
         assert!(meta_has(&r, "\"extname\":\"R\""));
         assert!(meta_has(&g, "\"FIXI_CHANNEL\":1"));
@@ -1216,8 +1282,8 @@ mod tests {
         let bytes = build_xisf_with_raw_xml(&xml, &pixels);
         let parsed = parse_xisf(&bytes, true).expect("parse should succeed");
         assert!(parsed.images[0].checksum.is_some());
-        let decoded = decode_image(&bytes, &parsed, 0).expect("decode should succeed");
-        assert_eq!(decoded.data.len(), 4);
+        let decoded = decode_image(&bytes, &parsed, 0, &ReadOptions::default()).expect("decode should succeed");
+        assert_eq!(decoded.data.f32().len(), 4);
     }
 
     #[test]
@@ -1238,7 +1304,7 @@ mod tests {
         }
         let bytes = build_xisf_with_raw_xml(&xml, &pixels);
         let parsed = parse_xisf(&bytes, true).expect("parse should succeed");
-        let err = decode_image(&bytes, &parsed, 0).unwrap_err();
+        let err = decode_image(&bytes, &parsed, 0, &ReadOptions::default()).unwrap_err();
         assert!(matches!(err, Error::Checksum { image: 0, .. }), "{err}");
     }
 
@@ -1281,7 +1347,7 @@ mod tests {
         assert!(img_props.contains_key("Instrument:Telescope:Aperture"));
 
         // properties surface in the meta JSON
-        let decoded = decode_image(&bytes, &parsed, 0).expect("decode should succeed");
+        let decoded = decode_image(&bytes, &parsed, 0, &ReadOptions::default()).expect("decode should succeed");
         assert!(meta_has(&decoded, "\"XISF:CreatorApplication\":\"PixInsight 1.8\""));
         assert!(meta_has(&decoded, "\"Observation:Time:Start\":\"2019-12-11T18:36:09.490\""));
         assert!(meta_has(&decoded, "\"Instrument:Camera:Name\":\"FLI Camera Plugin 2.0\""));
@@ -1297,10 +1363,10 @@ mod tests {
         let parsed = parse_xisf(&xisf, true).expect("parse should succeed");
         assert_eq!(parsed.images.len(), 1);
         assert_eq!(parsed.images[0].location_method, "inline");
-        let decoded = decode_image(&xisf, &parsed, 0).expect("decode should succeed");
-        assert_eq!(decoded.data.len(), 9);
-        assert!((decoded.data[0] - 5.0).abs() < f32::EPSILON);
-        assert!((decoded.data[8] - 13.0).abs() < f32::EPSILON);
+        let decoded = decode_image(&xisf, &parsed, 0, &ReadOptions::default()).expect("decode should succeed");
+        assert_eq!(decoded.data.f32().len(), 9);
+        assert!((decoded.data.f32()[0] - 5.0).abs() < f32::EPSILON);
+        assert!((decoded.data.f32()[8] - 13.0).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -1311,9 +1377,9 @@ mod tests {
         let xisf = build_inline_xisf("2:2", "UInt8", &b64, true);
         let parsed = parse_xisf(&xisf, true).expect("parse should succeed");
         assert_eq!(parsed.images[0].location_method, "embedded");
-        let decoded = decode_image(&xisf, &parsed, 0).expect("decode should succeed");
-        assert!((decoded.data[0] - 1.0).abs() < f32::EPSILON);
-        assert!((decoded.data[3] - 4.0).abs() < f32::EPSILON);
+        let decoded = decode_image(&xisf, &parsed, 0, &ReadOptions::default()).expect("decode should succeed");
+        assert!((decoded.data.f32()[0] - 1.0).abs() < f32::EPSILON);
+        assert!((decoded.data.f32()[3] - 4.0).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -1328,12 +1394,12 @@ mod tests {
         let xisf = build_xisf(&[spec]);
 
         let parsed = parse_xisf(&xisf, true).expect("parse should succeed");
-        let r = decode_image(&xisf, &parsed, 0).expect("R");
-        let g = decode_image(&xisf, &parsed, 1).expect("G");
-        let b = decode_image(&xisf, &parsed, 2).expect("B");
-        assert!((r.data[0] - 10.0).abs() < f32::EPSILON);
-        assert!((g.data[1] - 21.0).abs() < f32::EPSILON);
-        assert!((b.data[3] - 33.0).abs() < f32::EPSILON);
+        let r = decode_image(&xisf, &parsed, 0, &ReadOptions::default()).expect("R");
+        let g = decode_image(&xisf, &parsed, 1, &ReadOptions::default()).expect("G");
+        let b = decode_image(&xisf, &parsed, 2, &ReadOptions::default()).expect("B");
+        assert!((r.data.f32()[0] - 10.0).abs() < f32::EPSILON);
+        assert!((g.data.f32()[1] - 21.0).abs() < f32::EPSILON);
+        assert!((b.data.f32()[3] - 33.0).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -1353,17 +1419,17 @@ mod tests {
 
         assert_eq!(logical_hdus(&parsed).iter().map(|h| h.index).collect::<Vec<_>>(), vec![0, 1]);
 
-        let first = decode_image(&xisf, &parsed, 0).expect("decode #0");
-        assert_eq!(first.data.len(), 4);
-        assert!((first.data[0] - 10.0).abs() < f32::EPSILON);
+        let first = decode_image(&xisf, &parsed, 0, &ReadOptions::default()).expect("decode #0");
+        assert_eq!(first.data.f32().len(), 4);
+        assert!((first.data.f32()[0] - 10.0).abs() < f32::EPSILON);
 
-        let second = decode_image(&xisf, &parsed, 1).expect("decode #1");
-        assert_eq!(second.data.len(), 9);
-        assert!((second.data[0] - 1.0).abs() < f32::EPSILON);
-        assert!((second.data[8] - 9.0).abs() < f32::EPSILON);
+        let second = decode_image(&xisf, &parsed, 1, &ReadOptions::default()).expect("decode #1");
+        assert_eq!(second.data.f32().len(), 9);
+        assert!((second.data.f32()[0] - 1.0).abs() < f32::EPSILON);
+        assert!((second.data.f32()[8] - 9.0).abs() < f32::EPSILON);
 
         // out-of-range request fails predictably
-        let err = decode_image(&xisf, &parsed, 2).unwrap_err();
+        let err = decode_image(&xisf, &parsed, 2, &ReadOptions::default()).unwrap_err();
         assert!(err.to_string().contains("out of range"), "{err}");
     }
 
@@ -1386,7 +1452,7 @@ mod tests {
         let xisf = build_xisf(&[spec]);
 
         let parsed = parse_xisf(&xisf, true).expect("parse should succeed");
-        let decoded = decode_image(&xisf, &parsed, 0).expect("decode should succeed");
+        let decoded = decode_image(&xisf, &parsed, 0, &ReadOptions::default()).expect("decode should succeed");
 
         // Confirm WCS-relevant keywords survive into the synthesised header
         assert!(meta_has(&decoded, "\"CTYPE1\":\"RA---TAN\""));

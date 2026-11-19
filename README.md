@@ -17,6 +17,10 @@ for JS9 integration.
 - TypeScript runtime and JS9 adapter layer are implemented in `src/*.ts`.
 - Each source is copied into WASM memory once and parsed once; repeated
   `extractHDU` calls on the same source reuse that document.
+- Pixels can be read in double precision or in their stored type
+  (`Fixi.readImage`, `OutputType` in Rust); the JS9 path keeps receiving
+  `Float32Array`, unchanged. `computeZscale` / `computeStarMetrics` keep a
+  `Float64Array` in double precision.
 - JS9 compatibility helpers (`configureForJS9`, options normalization, strict checks)
   are provided by `Fixi`.
 - Integer FITS pixels equal to `BLANK` are decoded as `NaN` (compared on the
@@ -107,7 +111,16 @@ Global/browser object and CommonJS export: `Fixi`
 - `Fixi.init(options)`
 - `Fixi.ready()`
 - `Fixi.inspectFITS(source, options)`
-- `Fixi.extractHDU(source, hduIndex, options)`
+- `Fixi.extractHDU(source, hduIndex, options)`: a JS9 HDU, pixels as
+  `Float32Array`
+- `Fixi.readImage(source, hduIndex?, { output })`: pixels as a typed array.
+  `output: "f32"` (default) gives physical values as `Float32Array`;
+  `"f64"` as `Float64Array` (no precision lost for `BITPIX` -64, 32, 64);
+  `"native"` the stored values in their own type (`Uint16Array` for the
+  unsigned 16-bit convention, `Int32Array`, `BigInt64Array` /
+  `BigUint64Array` for `BITPIX = 64`, the XISF sample format, ...), with
+  `scaling: { bzero, bscale, blank }` saying what is left to apply.
+  `hduIndex` omitted: the first image HDU.
 - `Fixi.createRustWasmAdapter()`
 - `Fixi.configureForJS9(adapter, cfg)`
 - `Fixi.registerCompressionDecoder(name, decoderFn)`

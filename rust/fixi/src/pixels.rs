@@ -11,9 +11,69 @@
 //! in the tests as the reference): physical value `BZERO + BSCALE * raw`
 //! computed in f64, stored as f32, min / max over finite physical values.
 
+/// Output element of the physical-value loops: `f32` (the default, what
+/// JS9 receives) or `f64` (spec 3). Monomorphised, so the f32 loops are the
+/// same code as before.
+pub(crate) trait Out: Copy + Default {
+    const NAN: Self;
+    fn from_f64(v: f64) -> Self;
+    fn from_f32(v: f32) -> Self;
+    fn from_i64(v: i64) -> Self;
+    fn from_i32(v: i32) -> Self;
+    fn is_nan(self) -> bool;
+}
+
+impl Out for f32 {
+    const NAN: Self = f32::NAN;
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        v as f32
+    }
+    #[inline(always)]
+    fn from_f32(v: f32) -> Self {
+        v
+    }
+    #[inline(always)]
+    fn from_i64(v: i64) -> Self {
+        v as f32
+    }
+    #[inline(always)]
+    fn from_i32(v: i32) -> Self {
+        v as f32
+    }
+    #[inline(always)]
+    fn is_nan(self) -> bool {
+        self.is_nan()
+    }
+}
+
+impl Out for f64 {
+    const NAN: Self = f64::NAN;
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        v
+    }
+    #[inline(always)]
+    fn from_f32(v: f32) -> Self {
+        v as f64
+    }
+    #[inline(always)]
+    fn from_i64(v: i64) -> Self {
+        v as f64
+    }
+    #[inline(always)]
+    fn from_i32(v: i32) -> Self {
+        v as f64
+    }
+    #[inline(always)]
+    fn is_nan(self) -> bool {
+        self.is_nan()
+    }
+}
+
 /// How raw values become physical values.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum Scaling {
+pub(crate) enum Mode {
     /// `BSCALE = 1` and an integral `BZERO`, on integers of at most 32 bits:
     /// the physical value is an exact integer, so it is computed (and its
     /// min / max taken) in integers. `Offset(0)` is the identity.
@@ -22,22 +82,22 @@ pub(crate) enum Scaling {
     Linear { zero: f64, scale: f64 },
 }
 
-impl Scaling {
+impl Mode {
     /// `exact_ints`: raw values are integers of at most 32 bits, for which
     /// an integral offset is exact in both i64 and f64.
-    pub(crate) fn new(zero: f64, scale: f64, exact_ints: bool) -> Scaling {
+    pub(crate) fn new(zero: f64, scale: f64, exact_ints: bool) -> Mode {
         if exact_ints && scale == 1.0 && zero.fract() == 0.0 && zero.abs() <= (1u64 << 52) as f64 {
-            Scaling::Offset(zero as i64)
+            Mode::Offset(zero as i64)
         } else {
-            Scaling::Linear { zero, scale }
+            Mode::Linear { zero, scale }
         }
     }
 }
 
 /// Decoded pixels and their statistics.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Pixels {
-    pub(crate) data: Vec<f32>,
+pub(crate) struct Pixels<E = f32> {
+    pub(crate) data: Vec<E>,
     /// Over finite values; (0, 0) when empty, NaN when no value is finite.
     pub(crate) min: f64,
     pub(crate) max: f64,
@@ -110,15 +170,15 @@ fn bounds(len: usize, lo: f64, hi: f64) -> (f64, f64) {
 /// common BITPIX = 16 case (BZERO 0 or 32768), in 32-bit integers. The sum
 /// cannot overflow (`offset` fits in i32 with room for an i16), and i32 ->
 /// f32 rounds exactly like the exact integer would.
-pub(crate) fn i16_offset(raw: &[[u8; 2]], offset: i32) -> Pixels {
+pub(crate) fn i16_offset<E: Out>(raw: &[[u8; 2]], offset: i32) -> Pixels<E> {
     let len = raw.len();
-    let mut data = vec![0.0f32; len];
+    let mut data = vec![E::default(); len];
     let (mut lo, mut hi) = (i16::MAX, i16::MIN);
     for (out, &b) in data.iter_mut().zip(raw) {
         let r = i16::from_be_bytes(b);
         lo = lo.min(r);
         hi = hi.max(r);
-        *out = (r as i32 + offset) as f32;
+        *out = E::from_i32(r as i32 + offset);
     }
     let (min, max) = bounds(
         len,
@@ -142,21 +202,21 @@ pub(crate) const I16_OFFSET_LIMIT: i64 = i32::MAX as i64 - i16::MAX as i64 - 1;
 /// Every loop writes into a pre-sized output and keeps its accumulators in
 /// locals: captured by reference in an `extend` closure, they went through
 /// memory on every pixel and the f64 paths ran 2x slower than before.
-pub(crate) fn integers(
+pub(crate) fn integers<E: Out>(
     raw: impl Iterator<Item = i64>,
     len: usize,
     blank: Option<i64>,
-    scaling: Scaling,
-) -> Pixels {
-    let mut data = vec![0.0f32; len];
+    scaling: Mode,
+) -> Pixels<E> {
+    let mut data = vec![E::default(); len];
     match (scaling, blank) {
-        (Scaling::Offset(offset), None) => {
+        (Mode::Offset(offset), None) => {
             let (mut lo, mut hi) = (i64::MAX, i64::MIN);
             for (out, r) in data.iter_mut().zip(raw) {
                 let v = r + offset;
                 lo = lo.min(v);
                 hi = hi.max(v);
-                *out = v as f32;
+                *out = E::from_i64(v);
             }
             let (min, max) = bounds(len, lo as f64, hi as f64);
             Pixels {
@@ -167,18 +227,18 @@ pub(crate) fn integers(
                 blank_count: 0,
             }
         }
-        (Scaling::Offset(offset), Some(blank)) => {
+        (Mode::Offset(offset), Some(blank)) => {
             let (mut lo, mut hi) = (i64::MAX, i64::MIN);
             let mut blanks = 0usize;
             for (out, r) in data.iter_mut().zip(raw) {
                 if r == blank {
                     blanks += 1;
-                    *out = f32::NAN;
+                    *out = E::NAN;
                 } else {
                     let v = r + offset;
                     lo = lo.min(v);
                     hi = hi.max(v);
-                    *out = v as f32;
+                    *out = E::from_i64(v);
                 }
             }
             let (min, max) = bounds(len, lo as f64, hi as f64);
@@ -190,7 +250,7 @@ pub(crate) fn integers(
                 blank_count: blanks,
             }
         }
-        (Scaling::Linear { zero, scale }, blank) => {
+        (Mode::Linear { zero, scale }, blank) => {
             let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
             let (mut nans, mut blanks) = (0usize, 0usize);
             // With finite BZERO / BSCALE, an integer never scales to NaN
@@ -201,7 +261,7 @@ pub(crate) fn integers(
                     for (out, r) in data.iter_mut().zip(raw) {
                         let v = zero + scale * r as f64;
                         track(&mut lo, &mut hi, v);
-                        *out = v as f32;
+                        *out = E::from_f64(v);
                     }
                 }
                 _ => {
@@ -209,11 +269,11 @@ pub(crate) fn integers(
                         if Some(r) == blank {
                             blanks += 1;
                             nans += 1;
-                            *out = f32::NAN;
+                            *out = E::NAN;
                             continue;
                         }
                         let v = zero + scale * r as f64;
-                        let stored = v as f32;
+                        let stored = E::from_f64(v);
                         nans += stored.is_nan() as usize;
                         track(&mut lo, &mut hi, v);
                         *out = stored;
@@ -235,11 +295,11 @@ pub(crate) fn integers(
 /// Floating-point samples (f32 widened, or f64), scaled in f64 by
 /// `linear = Some((BZERO, BSCALE))`, or taken as they are with `None`
 /// (XISF, which has no scaling and keeps -0.0).
-pub(crate) fn floats(
+pub(crate) fn floats<E: Out>(
     raw: impl Iterator<Item = f64>,
     len: usize,
     linear: Option<(f64, f64)>,
-) -> Pixels {
+) -> Pixels<E> {
     match linear {
         Some((zero, scale)) => floats_with(raw, len, |x| zero + scale * x),
         None => floats_with(raw, len, |x| x),
@@ -247,17 +307,17 @@ pub(crate) fn floats(
 }
 
 #[inline(always)]
-fn floats_with(
+fn floats_with<E: Out>(
     raw: impl Iterator<Item = f64>,
     len: usize,
     physical: impl Fn(f64) -> f64,
-) -> Pixels {
-    let mut data = vec![0.0f32; len];
+) -> Pixels<E> {
+    let mut data = vec![E::default(); len];
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut nans = 0usize;
     for (out, x) in data.iter_mut().zip(raw) {
         let v = physical(x);
-        let stored = v as f32;
+        let stored = E::from_f64(v);
         nans += stored.is_nan() as usize;
         track(&mut lo, &mut hi, v);
         *out = stored;
@@ -275,7 +335,7 @@ fn floats_with(
 /// f32 samples with no scaling: a byte swap. With `fits_identity`,
 /// `x + 0.0` reproduces FITS's `0.0 + 1.0 * x` exactly (it turns -0.0 into
 /// +0.0); XISF samples are taken as they are.
-pub(crate) fn f32s(raw: impl Iterator<Item = f32>, len: usize, fits_identity: bool) -> Pixels {
+pub(crate) fn f32s<E: Out>(raw: impl Iterator<Item = f32>, len: usize, fits_identity: bool) -> Pixels<E> {
     if fits_identity {
         f32s_with(raw, len, |x| x + 0.0)
     } else {
@@ -284,15 +344,19 @@ pub(crate) fn f32s(raw: impl Iterator<Item = f32>, len: usize, fits_identity: bo
 }
 
 #[inline(always)]
-fn f32s_with(raw: impl Iterator<Item = f32>, len: usize, physical: impl Fn(f32) -> f32) -> Pixels {
-    let mut data = vec![0.0f32; len];
+fn f32s_with<E: Out>(
+    raw: impl Iterator<Item = f32>,
+    len: usize,
+    physical: impl Fn(f32) -> f32,
+) -> Pixels<E> {
+    let mut data = vec![E::default(); len];
     let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
     let mut nans = 0usize;
     for (out, x) in data.iter_mut().zip(raw) {
         let v = physical(x);
         nans += v.is_nan() as usize;
         track32(&mut lo, &mut hi, v);
-        *out = v;
+        *out = E::from_f32(v);
     }
     let (min, max) = bounds(len, lo as f64, hi as f64);
     Pixels {
@@ -301,6 +365,37 @@ fn f32s_with(raw: impl Iterator<Item = f32>, len: usize, physical: impl Fn(f32) 
         max,
         nan_count: nans,
         blank_count: 0,
+    }
+}
+
+/// Stored values as they are ([`crate::OutputType::Native`]): no scaling,
+/// `BLANK` left in place. Statistics over defined, finite values, as f64.
+pub(crate) fn native<T: Copy>(
+    raw: impl Iterator<Item = T>,
+    len: usize,
+    value: impl Fn(T) -> f64,
+    is_blank: impl Fn(T) -> bool,
+) -> Pixels<T> {
+    let mut data = Vec::with_capacity(len);
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut nans, mut blanks) = (0usize, 0usize);
+    for x in raw {
+        data.push(x);
+        if is_blank(x) {
+            blanks += 1;
+            continue;
+        }
+        let v = value(x);
+        nans += v.is_nan() as usize;
+        track(&mut lo, &mut hi, v);
+    }
+    let (min, max) = bounds(len, lo, hi);
+    Pixels {
+        data,
+        min,
+        max,
+        nan_count: nans,
+        blank_count: blanks,
     }
 }
 
@@ -479,20 +574,34 @@ mod tests {
                     _ => None,
                 };
                 let ints = raw.iter().map(|&r| r as i64);
-                let got = integers(ints, len, blank, Scaling::new(zero, scale, bitpix != 64));
-                assert_same(&got, &reference(&raw, true, blank, zero, scale), &what);
+                let mode = Mode::new(zero, scale, bitpix != 64);
+                let got = integers::<f32>(ints.clone(), len, blank, mode);
+                let want = reference(&raw, true, blank, zero, scale);
+                assert_same(&got, &want, &what);
+                // f64 output (spec 3): the physical value itself, same stats.
+                let wide = integers::<f64>(ints, len, blank, mode);
+                for (i, (&w, &r)) in wide.data.iter().zip(&raw).enumerate() {
+                    let exact = if blank == Some(r as i64) { f64::NAN } else { zero + scale * (r as i64) as f64 };
+                    assert!(same_f64(w, exact), "{what}: f64 pixel {i}: {w} vs {exact}");
+                }
+                assert!(same_f64(wide.min, want.min) && same_f64(wide.max, want.max), "{what}: f64 stats");
+                assert_eq!((wide.nan_count, wide.blank_count), (want.nan_count, want.blank_count));
             } else {
-                let got = floats(raw.iter().copied(), len, Some((zero, scale)));
+                let got = floats::<f32>(raw.iter().copied(), len, Some((zero, scale)));
                 assert_same(&got, &reference(&raw, false, None, zero, scale), &what);
+                let wide = floats::<f64>(raw.iter().copied(), len, Some((zero, scale)));
+                for (i, (&w, &x)) in wide.data.iter().zip(&raw).enumerate() {
+                    assert!(same_f64(w, zero + scale * x), "{what}: f64 pixel {i}");
+                }
                 if bitpix == -32 && (zero, scale) == (0.0, 1.0) {
-                    let got = f32s(raw.iter().map(|&r| r as f32), len, true);
+                    let got = f32s::<f32>(raw.iter().map(|&r| r as f32), len, true);
                     assert_same(&got, &reference(&raw, false, None, 0.0, 1.0), &what);
                 }
                 // XISF: no scaling at all, -0.0 kept.
-                let got = floats(raw.iter().copied(), len, None);
+                let got = floats::<f32>(raw.iter().copied(), len, None);
                 assert_same(&got, &reference_unscaled(&raw), &what);
                 if bitpix == -32 {
-                    let got = f32s(raw.iter().map(|&r| r as f32), len, false);
+                    let got = f32s::<f32>(raw.iter().map(|&r| r as f32), len, false);
                     assert_same(&got, &reference_unscaled(&raw), &what);
                 }
             }
@@ -501,30 +610,30 @@ mod tests {
 
     #[test]
     fn negative_zero_becomes_positive_as_before() {
-        let got = f32s([-0.0f32, 1.0].into_iter(), 2, true);
+        let got = f32s::<f32>([-0.0f32, 1.0].into_iter(), 2, true);
         assert_eq!(got.data[0].to_bits(), 0.0f32.to_bits());
-        let got = floats([-0.0f64].into_iter(), 1, Some((0.0, 1.0)));
+        let got = floats::<f32>([-0.0f64].into_iter(), 1, Some((0.0, 1.0)));
         assert_eq!(got.data[0].to_bits(), 0.0f32.to_bits());
         // XISF keeps it.
-        let got = f32s([-0.0f32].into_iter(), 1, false);
+        let got = f32s::<f32>([-0.0f32].into_iter(), 1, false);
         assert_eq!(got.data[0].to_bits(), (-0.0f32).to_bits());
     }
 
     #[test]
     fn offset_needs_exact_integers() {
-        assert_eq!(Scaling::new(32768.0, 1.0, true), Scaling::Offset(32768));
-        assert_eq!(Scaling::new(0.0, 1.0, true), Scaling::Offset(0));
+        assert_eq!(Mode::new(32768.0, 1.0, true), Mode::Offset(32768));
+        assert_eq!(Mode::new(0.0, 1.0, true), Mode::Offset(0));
         assert!(matches!(
-            Scaling::new(0.5, 1.0, true),
-            Scaling::Linear { .. }
+            Mode::new(0.5, 1.0, true),
+            Mode::Linear { .. }
         ));
         assert!(matches!(
-            Scaling::new(0.0, 2.0, true),
-            Scaling::Linear { .. }
+            Mode::new(0.0, 2.0, true),
+            Mode::Linear { .. }
         ));
         assert!(matches!(
-            Scaling::new(0.0, 1.0, false),
-            Scaling::Linear { .. }
+            Mode::new(0.0, 1.0, false),
+            Mode::Linear { .. }
         ));
     }
 }

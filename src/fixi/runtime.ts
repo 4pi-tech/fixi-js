@@ -62,6 +62,24 @@ namespace FixiRuntime {
       return FixiWasmRuntime.init(options).then(() => FixiRustAdapter.extractFromSource(source, hduIndex, strict));
     };
 
+    /**
+     * Reads an image as a typed array: `options.output` "f32" (default,
+     * Float32Array, what extractHDU gives JS9), "f64" (Float64Array) or
+     * "native" (the stored type: Uint16Array, Int32Array, BigInt64Array,
+     * ...). `hduIndex` null / undefined: the first image HDU.
+     */
+    Fixi.readImage = function readImage(
+      source: any,
+      hduIndex?: number | null,
+      options?: FixiReadImageOptions
+    ): Promise<FixiTypedImage> {
+      const strict =
+        FixiCore.normalizeComplianceMode(Fixi, options && options.fitsCompliance) === Fixi.COMPLIANCE_MODES.STRICT;
+      return FixiWasmRuntime.init(options).then(() =>
+        FixiRustAdapterHdu.readTypedImage(source, hduIndex, strict, options || {})
+      );
+    };
+
     Fixi.createRustWasmAdapter = function createRustWasmAdapter(): any {
       if (!FixiWasmRuntime.isReady()) {
         throw new Error('Fixi Rust/WASM runtime is not initialized; call Fixi.init() first');

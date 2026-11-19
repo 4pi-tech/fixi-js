@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.13.0
+
+Native pixel types and f64 output (spec 3). The JS9 path is unchanged.
+
+- `ReadOptions::output`: `OutputType::F32` (default, as before), `F64`
+  (physical values in double precision, `BLANK` -> NaN), `Native` (stored
+  values, unscaled, `BLANK` left in place, in the stored type). Native
+  applies the unsigned conventions exactly: `BZERO` -128 / 2^15 / 2^31 /
+  2^63 with `BSCALE` 1 give `I8` / `U16` / `U32` / `U64`; BZERO = 2^63 is
+  recognised from the card text, since 2^63 - 1 parses to the same f64.
+  Otherwise `Image::scaling` says what is left to apply (with `BLANK` as a
+  value of the returned type). XISF native output is the sample format.
+  Tile-compressed images support all three (native on integer images).
+- `Image::data` is now a typed `PixelData` (`dtype()`, `as_f32()`,
+  `as_f64()`, `to_f64_vec()`); `Image::output` records the choice. F64
+  headers have `BITPIX = -64` and no `BZERO` / `BSCALE` / `BLANK`; the F32
+  header is unchanged (JS9 never re-applies `BZERO` / `BSCALE`, and reads
+  `BLANK` only for integer data, so there was no bug to fix there).
+- `zscale_f64` and `star_metrics_f64`. Star metrics subtract a reference
+  level in f64 before running the f32 detector, so a large background keeps
+  its precision; same speed as the f32 path (179 vs 178 ms on 1024x1024).
+- WASM: `fixi_doc_read_image` options take `{"output": "f32" | "f64" |
+  "native"}`; image metadata gains `dtype` (and `scaling` for native);
+  `fixi_img_data_ptr` is a byte pointer, `fixi_img_data_bytes` its length,
+  `fixi_img_dtype` the pixel type as a code (cheaper than the metadata);
+  `fixi_zscale_f64`, `fixi_star_metrics_f64`.
+- TypeScript: `Fixi.readImage(source, hdu?, { output })` returns the matching
+  typed array (`BigInt64Array` / `BigUint64Array` for 64-bit integers).
+  `computeZscale` / `computeStarMetrics` keep `Float64Array` input in f64.
+- Tests: every BITPIX x output type with extremes (`i32::MAX`, `i64::MAX`,
+  2^24 + 1, 2^53 + 1, subnormals), the four unsigned conventions, BLANK in
+  native output, f64 property test; cfitsio cross-check now also compares
+  f64 output bit for bit and native output plus scaling on 29 / 13 image
+  HDUs; `test/precision.test.js` through the public API.
+
 ## 0.12.0
 
 Faster pixel decoding (spec 9). Output unchanged, bit for bit.

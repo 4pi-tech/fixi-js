@@ -344,4 +344,64 @@ namespace FixiRustAdapterHdu {
     const image = await extractImage(cache, hduIndex, strict);
     return buildJS9Hdu(cache, image, { extnum: hduIndex });
   }
+
+  /**
+   * Reads an image in the representation asked for (spec 3). `hduIndex`
+   * null / undefined selects the first image HDU (compressed included).
+   */
+  export async function readTypedImage(
+    source: any,
+    hduIndex: number | null | undefined,
+    strict: boolean,
+    options: FixiReadImageOptions
+  ): Promise<FixiTypedImage> {
+    const cache = await FixiRustAdapterSource.getCacheEntry(source, strict);
+    let index = hduIndex;
+    if (index === null || index === undefined) {
+      const first = (cache.summary.hdus || []).find(
+        (hdu) => hdu.kind === "image" || hdu.kind === "compressed-image"
+      );
+      if (!first) {
+        throw new Error("the file holds no image HDU");
+      }
+      index = first.index;
+    }
+    const read = FixiRustAdapterSource.getDocument(cache, strict).readImage(Number(index), options);
+    let meta: any;
+    try {
+      meta = JSON.parse(read.metaJson);
+    } catch (_error) {
+      throw new Error("unable to parse image metadata JSON returned by Rust backend");
+    }
+    const result: FixiTypedImage = {
+      index: Number(meta.index),
+      extname: meta.extname === null || meta.extname === undefined ? null : String(meta.extname),
+      dtype: String(meta.dtype),
+      data: read.image,
+      shape: Array.isArray(meta.axes) ? meta.axes.map((axis: any) => Number(axis)) : [],
+      naxis: Number(meta.naxis),
+      bitpix: Number(meta.bitpix),
+      header: normalizeHeader(meta.header),
+      cards: Array.isArray(meta.cards) ? meta.cards.map((card: any) => String(card)) : [],
+      min: toNumberOrNaN(meta.dmin),
+      max: toNumberOrNaN(meta.dmax),
+      nanCount: Number(meta.nanCount) || 0,
+      blankCount: Number(meta.blankCount) || 0,
+      warnings: normalizeWarnings(meta.warnings)
+    };
+    if ("scaling" in meta) {
+      result.scaling = meta.scaling
+        ? {
+            bzero: Number(meta.scaling.bzero),
+            bscale: Number(meta.scaling.bscale),
+            blank: meta.scaling.blank === null || meta.scaling.blank === undefined ? null : Number(meta.scaling.blank)
+          }
+        : null;
+    }
+    if (meta.compression) {
+      result.compression = meta.compression;
+    }
+    return result;
+  }
 }
+

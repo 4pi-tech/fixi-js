@@ -12,12 +12,12 @@ use std::io::Read;
 use flate2::read::{GzDecoder, ZlibDecoder};
 
 use super::heap::Table;
-use super::{resolve_blank, HeaderBuilder, ParsedHdu};
+use super::{native_ints, resolve_blank, unsigned_convention, HeaderBuilder, ParsedHdu};
 use crate::document::Format;
 use crate::error::{Error, Warning};
 use crate::hdu::Compression;
 use crate::header::{Header, Value};
-use crate::image::{Image, PixelStats};
+use crate::image::{Image, OutputType, PixelData, PixelStats, ReadOptions};
 use dither::{Dither, ZERO_VALUE};
 
 /// Compression codec (`ZCMPTYPE`).
@@ -350,7 +350,21 @@ struct Columns {
     zblank: Option<usize>,
 }
 
-pub(crate) fn decode(bytes: &[u8], hdu: &ParsedHdu, info: &TiledInfo, strict: bool) -> Result<Image, Error> {
+/// Output buffer of a tile-compressed image.
+enum Sink {
+    F32(Vec<f32>),
+    F64(Vec<f64>),
+    /// Stored integers, for [`OutputType::Native`] on an integer image.
+    Raw(Vec<i64>),
+}
+
+pub(crate) fn decode(
+    bytes: &[u8],
+    hdu: &ParsedHdu,
+    info: &TiledInfo,
+    strict: bool,
+    options: &ReadOptions,
+) -> Result<Image, Error> {
     let index = hdu.index;
     let codec_name = info.codec_name.as_str();
     if let Codec::Other(_) = &info.codec {
@@ -424,11 +438,36 @@ pub(crate) fn decode(bytes: &[u8], hdu: &ParsedHdu, info: &TiledInfo, strict: bo
     let kw_zzero = hdu.header.get("ZZERO").and_then(Value::as_f64);
     let kw_zblank = int(&hdu.header, "ZBLANK");
 
-    let mut image: Vec<f32> = Vec::new();
-    image
-        .try_reserve_exact(pixel_count)
-        .map_err(|_| overflow("image allocation"))?;
-    image.resize(pixel_count, 0.0);
+    // Native on a float image returns its physical floats in ZBITPIX's type
+    // (the stored quantized integers mean nothing on their own).
+    let output = options.output;
+    let native_raw = output == OutputType::Native && info.zbitpix > 0;
+    if native_raw && columns.zblank.is_some() {
+        return Err(Error::Unsupported {
+            hdu: Some(index),
+            what: "native output with a per-tile ZBLANK column".to_string(),
+        });
+    }
+    let wide = output == OutputType::F64 || (output == OutputType::Native && info.zbitpix == -64);
+    fn alloc<T: Clone>(n: usize, zero: T) -> Option<Vec<T>> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(n).ok()?;
+        v.resize(n, zero);
+        Some(v)
+    }
+    let mut image = if native_raw {
+        alloc(pixel_count, 0i64).map(Sink::Raw)
+    } else if wide {
+        alloc(pixel_count, 0f64).map(Sink::F64)
+    } else {
+        alloc(pixel_count, 0f32).map(Sink::F32)
+    }
+    .ok_or_else(|| overflow("image allocation"))?;
+    // cfitsio rounds unquantized values through f32 for 32-bit images when
+    // it returns floats; f64 output keeps the full value, as when cfitsio is
+    // asked for doubles.
+    let round32 = info.zbitpix == -32 && !wide;
+    let native_null = kw_zblank.or(blank);
     let mut stats = PixelStats::new();
     let mut blank_count = 0usize;
 
@@ -437,7 +476,8 @@ pub(crate) fn decode(bytes: &[u8], hdu: &ParsedHdu, info: &TiledInfo, strict: bo
         strides[d] = strides[d - 1] * info.znaxis[d - 1];
     }
 
-    let mut values_buf: Vec<f32> = Vec::new();
+    let mut values_buf: Vec<f64> = Vec::new();
+    let mut raw_buf: Vec<i64> = Vec::new();
     for t in 0..tile_count {
         // Tile origin and size.
         let mut rem = t;
@@ -460,10 +500,13 @@ pub(crate) fn decode(bytes: &[u8], hdu: &ParsedHdu, info: &TiledInfo, strict: bo
             ));
         }
 
-        // Physical values of the tile.
+        // Physical values of the tile (or, for native integers, the stored
+        // ones).
         values_buf.clear();
+        raw_buf.clear();
         match raw {
-            Raw::Floats(v) => values_buf.extend(v.into_iter().map(|f| stats.record(bzero + bscale * f))),
+            Raw::Ints(v) if native_raw => raw_buf.extend(v),
+            Raw::Floats(v) => values_buf.extend(v.into_iter().map(|f| stats.record64(bzero + bscale * f))),
             Raw::Ints(v) if info.zbitpix > 0 => {
                 let null = match columns.zblank {
                     Some(c) => Some(table.integer(t, c)?),
@@ -473,9 +516,9 @@ pub(crate) fn decode(bytes: &[u8], hdu: &ParsedHdu, info: &TiledInfo, strict: bo
                     if Some(i) == null {
                         blank_count += 1;
                         stats.nan_count += 1;
-                        values_buf.push(f32::NAN);
+                        values_buf.push(f64::NAN);
                     } else {
-                        values_buf.push(stats.record(bzero + bscale * i as f64));
+                        values_buf.push(stats.record64(bzero + bscale * i as f64));
                     }
                 }
             }
@@ -505,7 +548,7 @@ pub(crate) fn decode(bytes: &[u8], hdu: &ParsedHdu, info: &TiledInfo, strict: bo
                     if Some(i) == null {
                         blank_count += 1;
                         stats.nan_count += 1;
-                        values_buf.push(f32::NAN);
+                        values_buf.push(f64::NAN);
                         continue;
                     }
                     let f = if zero_code && i == ZERO_VALUE {
@@ -521,8 +564,8 @@ pub(crate) fn decode(bytes: &[u8], hdu: &ParsedHdu, info: &TiledInfo, strict: bo
                         }
                     };
                     // Rounded through f32 for 32-bit images, as cfitsio does.
-                    let f = if info.zbitpix == -32 { f as f32 as f64 } else { f };
-                    values_buf.push(stats.record(bzero + bscale * f));
+                    let f = if round32 { f as f32 as f64 } else { f };
+                    values_buf.push(stats.record64(bzero + bscale * f));
                 }
             }
         }
@@ -535,8 +578,16 @@ pub(crate) fn decode(bytes: &[u8], hdu: &ParsedHdu, info: &TiledInfo, strict: bo
             for d in 1..ndim {
                 base += (start[d] + coord[d]) * strides[d];
             }
-            let src = &values_buf[run * size[0]..(run + 1) * size[0]];
-            image[base..base + size[0]].copy_from_slice(src);
+            let span = run * size[0]..(run + 1) * size[0];
+            let dst = base..base + size[0];
+            match &mut image {
+                Sink::F32(out) => out[dst]
+                    .iter_mut()
+                    .zip(&values_buf[span])
+                    .for_each(|(o, &v)| *o = v as f32),
+                Sink::F64(out) => out[dst].copy_from_slice(&values_buf[span]),
+                Sink::Raw(out) => out[dst].copy_from_slice(&raw_buf[span]),
+            }
             for d in 1..ndim {
                 coord[d] += 1;
                 if coord[d] < size[d] {
@@ -546,11 +597,36 @@ pub(crate) fn decode(bytes: &[u8], hdu: &ParsedHdu, info: &TiledInfo, strict: bo
             }
         }
     }
-    let (min, max) = stats.bounds(pixel_count);
+    let (mut min, mut max) = stats.bounds(pixel_count);
+    let mut scaling = None;
+    let mut nan_count = stats.nan_count;
+    let data = match image {
+        Sink::F32(v) => PixelData::F32(v),
+        Sink::F64(v) => PixelData::F64(v),
+        Sink::Raw(v) => {
+            let unsigned = unsigned_convention(info.zbitpix, bzero, bscale, &cards);
+            let (data, s, sc) = native_ints(v.into_iter(), info.zbitpix, pixel_count, native_null, bzero, bscale, unsigned);
+            (min, max, nan_count, blank_count) = s;
+            scaling = sc;
+            data
+        }
+    };
 
     let mut header = Header::new(values, cards);
-    header.insert("FIXI_ORIG_BITPIX", Value::Int(info.zbitpix as i64));
-    header.insert("BITPIX", Value::Int(-32));
+    match output {
+        OutputType::F32 => {
+            header.insert("FIXI_ORIG_BITPIX", Value::Int(info.zbitpix as i64));
+            header.insert("BITPIX", Value::Int(-32));
+        }
+        OutputType::F64 => {
+            header.insert("FIXI_ORIG_BITPIX", Value::Int(info.zbitpix as i64));
+            header.insert("BITPIX", Value::Int(-64));
+            for key in ["BZERO", "BSCALE", "BLANK"] {
+                header.remove(key);
+            }
+        }
+        OutputType::Native => {}
+    }
 
     let mut shape = info.znaxis.clone();
     if shape.len() < 2 {
@@ -563,11 +639,13 @@ pub(crate) fn decode(bytes: &[u8], hdu: &ParsedHdu, info: &TiledInfo, strict: bo
         format: Format::Fits,
         naxis: info.znaxis.len(),
         shape,
-        data: image,
+        output,
+        data,
+        scaling,
         min,
         max,
         blank_count,
-        nan_count: stats.nan_count,
+        nan_count,
         header,
         properties: BTreeMap::new(),
         warnings,

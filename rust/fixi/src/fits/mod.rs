@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use crate::error::{Error, Warning};
 use crate::hdu::{Hdu, HduKind};
 use crate::header::{Header, Value};
-use crate::image::Image;
-use crate::pixels::{self, Scaling};
+use crate::image::{Image, OutputType, PixelData, ReadOptions, Scaling};
+use crate::pixels::{self, Mode, Out, Pixels};
 use crate::document::Format;
 use crate::{FITS_BLOCK_SIZE, FITS_CARD_SIZE, VALID_BITPIX};
 
@@ -271,7 +271,12 @@ pub(crate) fn parse_hdus(bytes: &[u8], strict: bool) -> Result<Vec<ParsedHdu>, E
     Ok(hdus)
 }
 
-pub(crate) fn decode_image_hdu(bytes: &[u8], hdu: &ParsedHdu, strict: bool) -> Result<Image, Error> {
+pub(crate) fn decode_image_hdu(
+    bytes: &[u8],
+    hdu: &ParsedHdu,
+    strict: bool,
+    options: &ReadOptions,
+) -> Result<Image, Error> {
     let bitpix = hdu.bitpix.ok_or_else(|| Error::MissingKeyword {
         hdu: hdu.index,
         key: "BITPIX".to_string(),
@@ -325,31 +330,40 @@ pub(crate) fn decode_image_hdu(bytes: &[u8], hdu: &ParsedHdu, strict: bool) -> R
     let mut warnings: Vec<Warning> = Vec::new();
     let blank = resolve_blank(hdu.index, &hdu.header, bitpix, strict, &mut warnings)?;
 
-    // One loop per BITPIX, dispatched here once (spec 9). The BLANK test
-    // needs the raw stored integer, before BZERO / BSCALE.
     let n = pixel_count;
-    let scaling = Scaling::new(bzero, bscale, matches!(bitpix, 8 | 16 | 32));
-    // `as_chunks` yields fixed-size arrays: no per-pixel bounds checks.
-    let pixels = match bitpix {
-        8 => pixels::integers(raw.iter().map(|&b| b as i64), n, blank, scaling),
-        16 => match (scaling, blank) {
-            (Scaling::Offset(offset), None) if offset.abs() <= pixels::I16_OFFSET_LIMIT => {
-                pixels::i16_offset(raw.as_chunks::<2>().0, offset as i32)
-            }
-            _ => pixels::integers(raw.as_chunks::<2>().0.iter().map(|&c| i16::from_be_bytes(c) as i64), n, blank, scaling),
-        },
-        32 => pixels::integers(raw.as_chunks::<4>().0.iter().map(|&c| i32::from_be_bytes(c) as i64), n, blank, scaling),
-        64 => pixels::integers(raw.as_chunks::<8>().0.iter().map(|&c| i64::from_be_bytes(c)), n, blank, scaling),
-        -32 if bzero == 0.0 && bscale == 1.0 => {
-            pixels::f32s(raw.as_chunks::<4>().0.iter().map(|&c| f32::from_be_bytes(c)), n, true)
+    let (data, stats, scaling) = match options.output {
+        OutputType::F32 => {
+            let p = physical::<f32>(raw, bitpix, n, blank, bzero, bscale);
+            (PixelData::F32(p.data), (p.min, p.max, p.nan_count, p.blank_count), None)
         }
-        -32 => pixels::floats(raw.as_chunks::<4>().0.iter().map(|&c| f32::from_be_bytes(c) as f64), n, Some((bzero, bscale))),
-        _ => pixels::floats(raw.as_chunks::<8>().0.iter().map(|&c| f64::from_be_bytes(c)), n, Some((bzero, bscale))),
+        OutputType::F64 => {
+            let p = physical::<f64>(raw, bitpix, n, blank, bzero, bscale);
+            (PixelData::F64(p.data), (p.min, p.max, p.nan_count, p.blank_count), None)
+        }
+        OutputType::Native => {
+            let unsigned = unsigned_convention(bitpix, bzero, bscale, &hdu.cards);
+            native(raw, bitpix, n, blank, bzero, bscale, unsigned)
+        }
     };
+    let (min, max, nan_count, blank_count) = stats;
 
     let mut header = Header::new(hdu.header.clone(), hdu.cards.clone());
-    header.insert("FIXI_ORIG_BITPIX", Value::Int(bitpix as i64));
-    header.insert("BITPIX", Value::Int(-32));
+    match options.output {
+        OutputType::F32 => {
+            // Unchanged since 0.1: what JS9 receives (it never re-applies
+            // BZERO / BSCALE, and reads BLANK only for integer data).
+            header.insert("FIXI_ORIG_BITPIX", Value::Int(bitpix as i64));
+            header.insert("BITPIX", Value::Int(-32));
+        }
+        OutputType::F64 => {
+            header.insert("FIXI_ORIG_BITPIX", Value::Int(bitpix as i64));
+            header.insert("BITPIX", Value::Int(-64));
+            for key in ["BZERO", "BSCALE", "BLANK"] {
+                header.remove(key);
+            }
+        }
+        OutputType::Native => {}
+    }
 
     Ok(Image {
         index: hdu.index,
@@ -357,17 +371,159 @@ pub(crate) fn decode_image_hdu(bytes: &[u8], hdu: &ParsedHdu, strict: bool) -> R
         format: Format::Fits,
         naxis: naxis as usize,
         shape,
-        data: pixels.data,
-        min: pixels.min,
-        max: pixels.max,
-        blank_count: pixels.blank_count,
-        nan_count: pixels.nan_count,
+        output: options.output,
+        data,
+        scaling,
+        min,
+        max,
+        blank_count,
+        nan_count,
         header,
         properties: BTreeMap::new(),
         warnings,
         compression: None,
         compressed_header: None,
     })
+}
+
+/// Physical values, `BLANK` -> NaN: one loop per BITPIX, dispatched once
+/// (spec 9). The BLANK test needs the raw stored integer, before BZERO /
+/// BSCALE. `as_chunks` yields fixed-size arrays: no per-pixel bounds checks.
+fn physical<E: Out>(raw: &[u8], bitpix: i32, n: usize, blank: Option<i64>, bzero: f64, bscale: f64) -> Pixels<E> {
+    let mode = Mode::new(bzero, bscale, matches!(bitpix, 8 | 16 | 32));
+    match bitpix {
+        8 => pixels::integers(raw.iter().map(|&b| b as i64), n, blank, mode),
+        16 => match (mode, blank) {
+            (Mode::Offset(offset), None) if offset.abs() <= pixels::I16_OFFSET_LIMIT => {
+                pixels::i16_offset(raw.as_chunks::<2>().0, offset as i32)
+            }
+            _ => pixels::integers(raw.as_chunks::<2>().0.iter().map(|&c| i16::from_be_bytes(c) as i64), n, blank, mode),
+        },
+        32 => pixels::integers(raw.as_chunks::<4>().0.iter().map(|&c| i32::from_be_bytes(c) as i64), n, blank, mode),
+        64 => pixels::integers(raw.as_chunks::<8>().0.iter().map(|&c| i64::from_be_bytes(c)), n, blank, mode),
+        -32 if bzero == 0.0 && bscale == 1.0 => {
+            pixels::f32s(raw.as_chunks::<4>().0.iter().map(|&c| f32::from_be_bytes(c)), n, true)
+        }
+        -32 => pixels::floats(raw.as_chunks::<4>().0.iter().map(|&c| f32::from_be_bytes(c) as f64), n, Some((bzero, bscale))),
+        _ => pixels::floats(raw.as_chunks::<8>().0.iter().map(|&c| f64::from_be_bytes(c)), n, Some((bzero, bscale))),
+    }
+}
+
+type Stats = (f64, f64, usize, usize);
+
+/// Whether BZERO / BSCALE are the unsigned (or, for BITPIX 8, signed)
+/// integer convention: BSCALE 1 and BZERO -128, 2^15, 2^31 or 2^63.
+/// BZERO = 2^63 is compared on the card text: 2^63 is an f64, but so is
+/// every integer from 2^63 - 512 up, so the parsed value cannot tell.
+pub(crate) fn unsigned_convention(bitpix: i32, bzero: f64, bscale: f64, cards: &[String]) -> bool {
+    if bscale != 1.0 {
+        return false;
+    }
+    match bitpix {
+        8 => bzero == -128.0,
+        16 => bzero == 32768.0,
+        32 => bzero == 2147483648.0,
+        64 => cards
+            .iter()
+            .find(|c| c.get(..8).map(str::trim_end) == Some("BZERO") && c.get(8..10) == Some("= "))
+            .and_then(|c| c.get(10..))
+            .map(|v| {
+                let v = v.split('/').next().unwrap_or("").trim();
+                let v = v.strip_prefix('+').unwrap_or(v);
+                let v = v.strip_suffix(".0").or_else(|| v.strip_suffix('.')).unwrap_or(v);
+                v == "9223372036854775808"
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// [`OutputType::Native`]: stored values, with the unsigned conventions
+/// applied exactly (a flip of the sign bit).
+fn native(
+    raw: &[u8],
+    bitpix: i32,
+    n: usize,
+    blank: Option<i64>,
+    bzero: f64,
+    bscale: f64,
+    unsigned: bool,
+) -> (PixelData, Stats, Option<Scaling>) {
+    match bitpix {
+        8 => native_ints(raw.iter().map(|&b| b as i64), bitpix, n, blank, bzero, bscale, unsigned),
+        16 => native_ints(raw.as_chunks::<2>().0.iter().map(|&c| i16::from_be_bytes(c) as i64), bitpix, n, blank, bzero, bscale, unsigned),
+        32 => native_ints(raw.as_chunks::<4>().0.iter().map(|&c| i32::from_be_bytes(c) as i64), bitpix, n, blank, bzero, bscale, unsigned),
+        64 => native_ints(raw.as_chunks::<8>().0.iter().map(|&c| i64::from_be_bytes(c)), bitpix, n, blank, bzero, bscale, unsigned),
+        -32 => {
+            let p = pixels::native(raw.as_chunks::<4>().0.iter().map(|&c| f32::from_be_bytes(c)), n, |x| x as f64, |_| false);
+            let stats = (p.min, p.max, p.nan_count, 0);
+            (PixelData::F32(p.data), stats, float_scaling(bzero, bscale))
+        }
+        _ => {
+            let p = pixels::native(raw.as_chunks::<8>().0.iter().map(|&c| f64::from_be_bytes(c)), n, |x| x, |_| false);
+            let stats = (p.min, p.max, p.nan_count, 0);
+            (PixelData::F64(p.data), stats, float_scaling(bzero, bscale))
+        }
+    }
+}
+
+fn float_scaling(bzero: f64, bscale: f64) -> Option<Scaling> {
+    (bzero != 0.0 || bscale != 1.0).then_some(Scaling {
+        bzero,
+        bscale,
+        blank: None,
+    })
+}
+
+/// Native integers of `bitpix` bits from raw stored values (also used for
+/// tile-compressed images).
+pub(crate) fn native_ints(
+    raw: impl Iterator<Item = i64>,
+    bitpix: i32,
+    n: usize,
+    blank: Option<i64>,
+    bzero: f64,
+    bscale: f64,
+    unsigned: bool,
+) -> (PixelData, Stats, Option<Scaling>) {
+    // Scaling left to apply, with BLANK as a value of the returned type.
+    let scaling = |blank_native: Option<i64>| {
+        if unsigned {
+            blank_native.map(|b| Scaling {
+                bzero: 0.0,
+                bscale: 1.0,
+                blank: Some(b),
+            })
+        } else if bzero == 0.0 && bscale == 1.0 && blank.is_none() {
+            None
+        } else {
+            Some(Scaling {
+                bzero,
+                bscale,
+                blank: blank_native,
+            })
+        }
+    };
+    macro_rules! ints {
+        ($variant:ident, $t:ty, $to_native:expr) => {{
+            let to_native = $to_native;
+            let b: Option<$t> = blank.map(to_native);
+            let p = pixels::native(raw.map(to_native), n, |x: $t| x as f64, |x: $t| Some(x) == b);
+            let stats = (p.min, p.max, p.nan_count, p.blank_count);
+            // A u64 BLANK above i64::MAX keeps its bits (2's complement).
+            (PixelData::$variant(p.data), stats, scaling(b.map(|b| b as i64)))
+        }};
+    }
+    match (bitpix, unsigned) {
+        (8, false) => ints!(U8, u8, |r: i64| r as u8),
+        (8, true) => ints!(I8, i8, |r: i64| (r as u8 ^ 0x80) as i8),
+        (16, false) => ints!(I16, i16, |r: i64| r as i16),
+        (16, true) => ints!(U16, u16, |r: i64| r as u16 ^ 0x8000),
+        (32, false) => ints!(I32, i32, |r: i64| r as i32),
+        (32, true) => ints!(U32, u32, |r: i64| r as u32 ^ 0x8000_0000),
+        (_, false) => ints!(I64, i64, |r: i64| r),
+        (_, true) => ints!(U64, u64, |r: i64| r as u64 ^ (1 << 63)),
+    }
 }
 
 /// The `BLANK` value to apply to this HDU, if any (FITS 4.0 §4.4.2.5).
@@ -641,7 +797,7 @@ mod tests {
 
     fn decode(fits: &[u8], strict: bool) -> Result<Image, Error> {
         let hdus = parse_hdus(fits, strict)?;
-        decode_image_hdu(fits, &hdus[0], strict)
+        decode_image_hdu(fits, &hdus[0], strict, &ReadOptions::default())
     }
 
     fn codes(image: &Image) -> Vec<&'static str> {
@@ -664,7 +820,7 @@ mod tests {
         }
         let fits = make_fits(16, 10, 10, &["BLANK   =               -32768"], &i16_payload(&values));
         let decoded = decode(&fits, true).expect("decode");
-        assert_eq!(nan_indexes(&decoded.data), vec![3, 50, 99]);
+        assert_eq!(nan_indexes(&decoded.data.f32()), vec![3, 50, 99]);
         assert_eq!((decoded.blank_count, decoded.nan_count), (3, 3));
         // min / max from the 97 others: 5 (i = 0) and 985 (i = 98).
         assert_eq!((decoded.min, decoded.max), (5.0, 985.0));
@@ -683,8 +839,8 @@ mod tests {
             &i16_payload(&values),
         );
         let decoded = decode(&fits, true).expect("decode");
-        assert!(decoded.data[0].is_nan());
-        assert_eq!(&decoded.data[1..], &[1.0, 32768.0, 65535.0]);
+        assert!(decoded.data.f32()[0].is_nan());
+        assert_eq!(&decoded.data.f32()[1..], &[1.0, 32768.0, 65535.0]);
 
         // A BLANK equal to the *scaled* value of a pixel must not match it.
         let fits = make_fits(
@@ -695,7 +851,7 @@ mod tests {
             &i16_payload(&values),
         );
         let decoded = decode(&fits, true).expect("decode");
-        assert!(nan_indexes(&decoded.data).is_empty());
+        assert!(nan_indexes(&decoded.data.f32()).is_empty());
     }
 
     #[test]
@@ -709,7 +865,7 @@ mod tests {
         for ((bitpix, data, blank), at) in cases.into_iter().zip(expected) {
             let fits = make_fits(bitpix, 4, 1, &[blank], &data);
             let decoded = decode(&fits, true).expect("decode");
-            assert_eq!(nan_indexes(&decoded.data), vec![at], "BITPIX {bitpix}");
+            assert_eq!(nan_indexes(&decoded.data.f32()), vec![at], "BITPIX {bitpix}");
             assert_eq!(decoded.blank_count, 1, "BITPIX {bitpix}");
         }
     }
@@ -720,7 +876,7 @@ mod tests {
         let fits = make_fits(-32, 4, 1, &["BLANK   =                    3"], &data);
         let decoded = decode(&fits, true).expect("decode");
         // The NaN already in the data is kept; BLANK adds none.
-        assert_eq!(nan_indexes(&decoded.data), vec![1]);
+        assert_eq!(nan_indexes(&decoded.data.f32()), vec![1]);
         assert_eq!((decoded.blank_count, decoded.nan_count), (0, 1));
         assert_eq!(codes(&decoded), vec!["blank_on_float_image"]);
         assert_eq!(decoded.warnings[0].hdu, Some(0));
@@ -737,7 +893,7 @@ mod tests {
             assert!(error.to_string().contains("BLANK") && error.to_string().contains("HDU 0"));
 
             let decoded = decode(&fits, false).expect("compat decodes");
-            assert!(nan_indexes(&decoded.data).is_empty());
+            assert!(nan_indexes(&decoded.data.f32()).is_empty());
             assert_eq!(codes(&decoded), vec!["invalid_blank"]);
         }
     }
@@ -747,7 +903,7 @@ mod tests {
         let values: Vec<i16> = vec![1, 2, 3, 4];
         let fits = make_fits(16, 4, 1, &["BLANK   =                70000"], &i16_payload(&values));
         let decoded = decode(&fits, true).expect("decode");
-        assert!(nan_indexes(&decoded.data).is_empty());
+        assert!(nan_indexes(&decoded.data.f32()).is_empty());
         assert_eq!(codes(&decoded), vec!["blank_out_of_range"]);
 
         let fits = make_fits(8, 4, 1, &["BLANK   =                   -1"], &[1, 2, 3, 4]);
@@ -786,6 +942,142 @@ mod tests {
         let image = decode(&fits, true).expect("decode");
         assert_eq!(image.header.get("BITPIX"), Some(&Value::Int(-32)));
         assert_eq!(image.header.get("FIXI_ORIG_BITPIX"), Some(&Value::Int(16)));
-        assert_eq!(image.data, vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(image.data.f32(), vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    // ---------------------------------------------------------- spec 3
+
+    fn read(fits: &[u8], output: OutputType) -> Image {
+        let hdus = parse_hdus(fits, true).expect("parse");
+        decode_image_hdu(fits, &hdus[0], true, &ReadOptions::output(output)).expect("decode")
+    }
+
+    fn be<T, const N: usize>(values: &[T], f: impl Fn(&T) -> [u8; N]) -> Vec<u8> {
+        values.iter().flat_map(f).collect()
+    }
+
+    #[test]
+    fn every_bitpix_in_every_output_type() {
+        // (BITPIX, payload, exact physical values)
+        let i32s = [i32::MAX, i32::MIN, (1 << 24) + 1, -7];
+        let i64s = [i64::MAX, i64::MIN, (1 << 53) + 1, 3];
+        let f32s = [f32::from_bits(1), f32::MAX, -1.5, 0.1];
+        let f64s = [f64::from_bits(1), 0.1 + 1e-15, -1e300, 2.5];
+        let cases: Vec<(i32, Vec<u8>, Vec<f64>)> = vec![
+            (8, vec![0, 255, 7, 128], vec![0.0, 255.0, 7.0, 128.0]),
+            (16, be(&[i16::MIN, i16::MAX, -1, 0], |v| v.to_be_bytes()), vec![-32768.0, 32767.0, -1.0, 0.0]),
+            (32, be(&i32s, |v| v.to_be_bytes()), i32s.iter().map(|&v| v as f64).collect()),
+            (64, be(&i64s, |v| v.to_be_bytes()), i64s.iter().map(|&v| v as f64).collect()),
+            (-32, be(&f32s, |v| v.to_be_bytes()), f32s.iter().map(|&v| v as f64).collect()),
+            (-64, be(&f64s, |v| v.to_be_bytes()), f64s.to_vec()),
+        ];
+        for (bitpix, data, physical) in cases {
+            let fits = make_fits(bitpix, 4, 1, &[], &data);
+
+            let f32_image = read(&fits, OutputType::F32);
+            let want32: Vec<f32> = physical.iter().map(|&v| v as f32).collect();
+            assert_eq!(f32_image.data.f32(), &want32[..], "BITPIX {bitpix} F32");
+            assert_eq!(f32_image.header.get("BITPIX"), Some(&Value::Int(-32)));
+
+            let f64_image = read(&fits, OutputType::F64);
+            assert_eq!(f64_image.data.as_f64().unwrap(), &physical[..], "BITPIX {bitpix} F64");
+            assert_eq!(f64_image.header.get("BITPIX"), Some(&Value::Int(-64)));
+            assert_eq!(f64_image.header.get("FIXI_ORIG_BITPIX"), Some(&Value::Int(bitpix as i64)));
+
+            let native = read(&fits, OutputType::Native);
+            assert_eq!(native.scaling, None, "BITPIX {bitpix}");
+            assert_eq!(native.header.get("BITPIX"), Some(&Value::Int(bitpix as i64)));
+            let expected = match bitpix {
+                8 => PixelData::U8(data.clone()),
+                16 => PixelData::I16(vec![i16::MIN, i16::MAX, -1, 0]),
+                32 => PixelData::I32(i32s.to_vec()),
+                64 => PixelData::I64(i64s.to_vec()),
+                -32 => PixelData::F32(f32s.to_vec()),
+                _ => PixelData::F64(f64s.to_vec()),
+            };
+            assert_eq!(native.data, expected, "BITPIX {bitpix} Native");
+        }
+    }
+
+    #[test]
+    fn f64_keeps_what_f32_rounds() {
+        let v: f64 = 0.1 + 1e-15;
+        let fits = make_fits(-64, 1, 1, &[], &v.to_be_bytes());
+        assert_eq!(read(&fits, OutputType::F64).data.as_f64().unwrap()[0], v);
+        assert_eq!(read(&fits, OutputType::F32).data.f32()[0], v as f32);
+        assert_ne!(read(&fits, OutputType::F32).data.f32()[0] as f64, v);
+
+        // 2^24 + 1 survives f64 and Native, not f32.
+        let fits = make_fits(32, 1, 1, &[], &((1i32 << 24) + 1).to_be_bytes());
+        assert_eq!(read(&fits, OutputType::F64).data.as_f64().unwrap()[0], 16_777_217.0);
+        assert_eq!(read(&fits, OutputType::Native).data, PixelData::I32(vec![16_777_217]));
+        assert_eq!(read(&fits, OutputType::F32).data.f32()[0], 16_777_216.0);
+    }
+
+    #[test]
+    fn unsigned_conventions_round_trip_exactly() {
+        // BITPIX 8, BZERO -128: signed bytes.
+        let fits = make_fits(8, 3, 1, &["BZERO   =                 -128"], &[0, 128, 255]);
+        let image = read(&fits, OutputType::Native);
+        assert_eq!(image.data, PixelData::I8(vec![-128, 0, 127]));
+        assert_eq!(image.scaling, None);
+        assert_eq!((image.min, image.max), (-128.0, 127.0));
+        assert_eq!(read(&fits, OutputType::F64).data.as_f64().unwrap(), &[-128.0, 0.0, 127.0]);
+
+        // BITPIX 16, BZERO 32768: u16.
+        let fits = make_fits(16, 3, 1, &["BZERO   =                32768"], &be(&[i16::MIN, 0, i16::MAX], |v| v.to_be_bytes()));
+        assert_eq!(read(&fits, OutputType::Native).data, PixelData::U16(vec![0, 32768, 65535]));
+
+        // BITPIX 32, BZERO 2^31: u32.
+        let fits = make_fits(32, 3, 1, &["BZERO   =           2147483648"], &be(&[i32::MIN, 0, i32::MAX], |v| v.to_be_bytes()));
+        assert_eq!(read(&fits, OutputType::Native).data, PixelData::U32(vec![0, 1 << 31, u32::MAX]));
+
+        // BITPIX 64, BZERO 2^63: u64, exact where f64 is not.
+        let raw = [i64::MIN, 0, i64::MAX, i64::MAX - 1];
+        let fits = make_fits(64, 4, 1, &["BZERO   =  9223372036854775808"], &be(&raw, |v| v.to_be_bytes()));
+        let image = read(&fits, OutputType::Native);
+        assert_eq!(image.data, PixelData::U64(vec![0, 1 << 63, u64::MAX, u64::MAX - 1]));
+        assert_eq!(image.scaling, None);
+
+        // 2^63 - 1 parses to the same f64 as 2^63 but is not the convention.
+        let fits = make_fits(64, 4, 1, &["BZERO   =  9223372036854775807"], &be(&raw, |v| v.to_be_bytes()));
+        let image = read(&fits, OutputType::Native);
+        assert_eq!(image.data, PixelData::I64(raw.to_vec()));
+        assert!(image.scaling.is_some());
+
+        // BSCALE != 1: not the convention either.
+        let fits = make_fits(16, 1, 1, &["BZERO   =                32768", "BSCALE  =                    2"], &[0, 1]);
+        let image = read(&fits, OutputType::Native);
+        assert_eq!(image.data, PixelData::I16(vec![1]));
+        assert_eq!(image.scaling.unwrap().bscale, 2.0);
+    }
+
+    #[test]
+    fn native_leaves_blank_in_place_and_reports_it() {
+        let values: Vec<i16> = vec![5, -32768, 7];
+        let fits = make_fits(16, 3, 1, &["BZERO   =                32768", "BLANK   =               -32768"], &i16_payload(&values));
+        let image = read(&fits, OutputType::Native);
+        assert_eq!(image.data, PixelData::U16(vec![32773, 0, 32775]));
+        assert_eq!(image.blank_count, 1);
+        assert_eq!(image.nan_count, 0);
+        // BLANK as a value of the returned type: raw -32768 is u16 0.
+        assert_eq!(image.scaling, Some(Scaling { bzero: 0.0, bscale: 1.0, blank: Some(0) }));
+        assert_eq!((image.min, image.max), (32773.0, 32775.0));
+
+        let fits = make_fits(16, 3, 1, &["BZERO   =                   10", "BLANK   =                    7"], &i16_payload(&values));
+        let image = read(&fits, OutputType::Native);
+        assert_eq!(image.data, PixelData::I16(values.clone()));
+        assert_eq!(image.scaling, Some(Scaling { bzero: 10.0, bscale: 1.0, blank: Some(7) }));
+
+        // F64: BLANK -> NaN, and BZERO / BSCALE / BLANK leave the header.
+        let image = read(&fits, OutputType::F64);
+        let data = image.data.as_f64().unwrap();
+        assert_eq!((data[0], data[1]), (15.0, -32758.0));
+        assert!(data[2].is_nan());
+        for key in ["BZERO", "BSCALE", "BLANK"] {
+            assert!(image.header.get(key).is_none(), "{key}");
+        }
+        // F32 keeps the header JS9 has always received.
+        assert_eq!(read(&fits, OutputType::F32).header.get("BZERO"), Some(&Value::Int(10)));
     }
 }

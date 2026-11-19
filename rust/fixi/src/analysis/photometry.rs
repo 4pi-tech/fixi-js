@@ -134,6 +134,43 @@ pub fn star_metrics(
     compute_star_metrics(image, width, height, *opts).map_err(Error::InvalidArgument)
 }
 
+/// [`star_metrics`] on f64 pixels ([`crate::OutputType::F64`]).
+///
+/// The detector works in f32. Converting f64 pixels directly would lose the
+/// background's low digits when it is large (a 1e6 ADU level keeps ~0.06 ADU
+/// of resolution in f32), so a reference level, the median of a sample of
+/// the finite pixels, is subtracted in f64 first and added back to the
+/// absolute results (background, threshold, peaks). Flux, HFR, FWHM and
+/// shapes are background-relative and come out unchanged.
+pub fn star_metrics_f64(
+    image: &[f64],
+    width: usize,
+    height: usize,
+    opts: &StarMetricsOptions,
+) -> Result<StarMetrics, Error> {
+    let level = reference_level(image);
+    let shifted: Vec<f32> = image.iter().map(|&v| (v - level) as f32).collect();
+    let mut metrics = star_metrics(&shifted, width, height, opts)?;
+    metrics.background += level;
+    metrics.threshold += level;
+    for star in metrics.stars.iter_mut() {
+        star.peak += level;
+    }
+    Ok(metrics)
+}
+
+/// Median of up to ~10 000 finite pixels, 0 when there is none.
+fn reference_level(image: &[f64]) -> f64 {
+    let stride = (image.len() / 10_000).max(1);
+    let mut sample: Vec<f64> = image.iter().step_by(stride).copied().filter(|v| v.is_finite()).collect();
+    if sample.is_empty() {
+        return 0.0;
+    }
+    let mid = sample.len() / 2;
+    let (_, m, _) = sample.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    *m
+}
+
 pub(crate) fn compute_star_metrics(
     image: &[f32],
     width: usize,
@@ -1711,5 +1748,39 @@ mod nan_tests {
         assert_eq!(metrics.warnings[0].code, "too_few_finite_pixels");
         assert!(metrics.background.is_nan());
         assert!(metrics.summary().hfr.median.is_nan());
+    }
+
+    /// On a 1e6 ADU background, the f64 entry point keeps the precision the
+    /// f32 one loses, and finds the same stars.
+    #[test]
+    fn f64_entry_point_keeps_a_large_background() {
+        let (mut image32, width, height, _) = twenty_star_field();
+        // Gaussian-ish noise (sum of uniforms), sigma ~ 6 ADU.
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        for p in image32.iter_mut() {
+            let mut sum = 0.0;
+            for _ in 0..4 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                sum += (x >> 11) as f64 / (1u64 << 53) as f64 - 0.5;
+            }
+            *p += (sum * 10.4) as f32;
+        }
+        let offset = 1.0e6;
+        let image64: Vec<f64> = image32.iter().map(|&v| v as f64 + offset).collect();
+        let opts = StarMetricsOptions { max_radius: 8.0, ..Default::default() };
+
+        let reference = star_metrics(&image32, width, height, &opts).expect("f32");
+        let wide = star_metrics_f64(&image64, width, height, &opts).expect("f64");
+        assert_eq!(wide.stars.len(), reference.stars.len());
+        assert!((wide.background - offset - reference.background).abs() < 0.01, "background {}", wide.background);
+        let fwhm = |m: &StarMetrics| m.summary().fwhm.median;
+        assert!((fwhm(&wide) - fwhm(&reference)).abs() < 1e-3);
+
+        // The same data squeezed through f32 directly loses the noise.
+        let lossy: Vec<f32> = image64.iter().map(|&v| v as f32).collect();
+        let direct = star_metrics(&lossy, width, height, &opts).expect("lossy");
+        assert!((direct.noise - reference.noise).abs() > (wide.noise - reference.noise).abs());
     }
 }

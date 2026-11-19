@@ -140,7 +140,7 @@ impl Document {
     }
 
     /// Decodes the image of HDU `index`.
-    pub fn read_image(&self, index: usize, _options: &ReadOptions) -> Result<Image, Error> {
+    pub fn read_image(&self, index: usize, options: &ReadOptions) -> Result<Image, Error> {
         match &self.parsed {
             Parsed::Fits(hdus) => {
                 let hdu = hdus.get(index).ok_or(Error::IndexOutOfRange {
@@ -148,12 +148,12 @@ impl Document {
                     count: hdus.len(),
                 })?;
                 if let Some(info) = &hdu.tiled {
-                    return fits::tiled::decode(&self.bytes, hdu, info, self.options.strict());
+                    return fits::tiled::decode(&self.bytes, hdu, info, self.options.strict(), options);
                 }
                 if !hdu.is_image {
                     return Err(Error::NotAnImage { hdu: index });
                 }
-                fits::decode_image_hdu(&self.bytes, hdu, self.options.strict())
+                fits::decode_image_hdu(&self.bytes, hdu, self.options.strict(), options)
             }
             #[cfg(feature = "xisf")]
             Parsed::Xisf(parsed) => {
@@ -163,7 +163,7 @@ impl Document {
                         count: self.hdus.len(),
                     });
                 }
-                xisf::decode_image(&self.bytes, parsed, index)
+                xisf::decode_image(&self.bytes, parsed, index, options)
             }
         }
     }

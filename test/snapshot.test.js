@@ -20,7 +20,8 @@ function stripWarningHdu(warnings) {
   return warnings.map(({ hdu, ...rest }) => rest);
 }
 
-// Fields added since fixi 0.8: summary.warnings, warnings[].hdu.
+// Fields added since fixi 0.8: summary.warnings, warnings[].hdu, and
+// (0.13, spec 3) meta.dtype, always "float32" on this path.
 // api_version is the binding version and changes by design.
 function stripAdditive(json, kind) {
   const out = JSON.parse(JSON.stringify(json));
@@ -29,6 +30,10 @@ function stripAdditive(json, kind) {
     delete out.warnings;
   }
   if (Array.isArray(out.warnings)) out.warnings = stripWarningHdu(out.warnings);
+  if (kind === "meta") {
+    if (out.dtype !== "float32") throw new Error(`JS9 path returned dtype ${out.dtype}`);
+    delete out.dtype;
+  }
   return out;
 }
 

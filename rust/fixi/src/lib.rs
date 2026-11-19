@@ -24,12 +24,14 @@ mod pixels;
 mod xisf;
 
 #[cfg(feature = "analysis")]
-pub use analysis::{star_metrics, zscale, StarMetrics, StarMetricsOptions, ZscaleOptions, ZscaleResult};
+pub use analysis::{
+    star_metrics, star_metrics_f64, zscale, zscale_f64, StarMetrics, StarMetricsOptions, ZscaleOptions, ZscaleResult,
+};
 pub use document::{is_xisf, Compliance, Document, Format, ParseOptions};
 pub use error::{Error, Warning};
 pub use hdu::{Compression, Hdu, HduKind};
 pub use header::{Header, Value};
-pub use image::{Image, ReadOptions};
+pub use image::{Image, OutputType, PixelData, ReadOptions, Scaling};
 
 /// Version of this crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
