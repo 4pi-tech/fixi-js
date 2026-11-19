@@ -20,6 +20,7 @@ mod hdu;
 mod header;
 mod image;
 mod pixels;
+mod region;
 #[cfg(feature = "xisf")]
 mod xisf;
 
@@ -32,6 +33,7 @@ pub use error::{Error, Warning};
 pub use hdu::{Compression, Hdu, HduKind};
 pub use header::{Header, Value};
 pub use image::{Image, OutputType, PixelData, ReadOptions, Scaling};
+pub use region::Region;
 
 /// Version of this crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -40,5 +42,7 @@ pub(crate) const FITS_BLOCK_SIZE: usize = 2880;
 pub(crate) const FITS_CARD_SIZE: usize = 80;
 pub(crate) const VALID_BITPIX: [i32; 6] = [8, 16, 32, 64, -32, -64];
 
+#[cfg(test)]
+mod partial_tests;
 #[cfg(test)]
 mod robustness;

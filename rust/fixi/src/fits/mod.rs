@@ -10,6 +10,7 @@ use crate::hdu::{Hdu, HduKind};
 use crate::header::{Header, Value};
 use crate::image::{Image, OutputType, PixelData, ReadOptions, Scaling};
 use crate::pixels::{self, Mode, Out, Pixels};
+use crate::region::{update_header, Selection};
 use crate::document::Format;
 use crate::{FITS_BLOCK_SIZE, FITS_CARD_SIZE, VALID_BITPIX};
 
@@ -303,10 +304,10 @@ pub(crate) fn decode_image_hdu(
         });
     }
 
-    let mut shape = hdu.axes.clone();
-    if shape.len() < 2 {
-        shape.push(1);
-    }
+    // Region / stride (spec 7): only the selected samples' bytes are
+    // copied out of the data unit, then decoded exactly like a whole image.
+    let selection = Selection::resolve(hdu.index, &hdu.axes, options.region.as_ref(), options.stride.as_deref())?;
+    let shape = selection.out_shape();
 
     let bytes_per_pixel = (bitpix.unsigned_abs() as usize) / 8;
     let pixel_count = axes_product(&hdu.axes).ok_or_else(|| overflow(hdu.index, "axis product"))?;
@@ -322,7 +323,14 @@ pub(crate) fn decode_image_hdu(
         });
     }
 
-    let raw = &bytes[hdu.data_offset..hdu.data_offset + payload_len];
+    let whole = &bytes[hdu.data_offset..hdu.data_offset + payload_len];
+    let gathered;
+    let raw: &[u8] = if selection.is_full() {
+        whole
+    } else {
+        gathered = selection.gather(whole, bytes_per_pixel);
+        &gathered
+    };
 
     let bzero = get_f64(&hdu.header, "BZERO").unwrap_or(0.0);
     let bscale = get_f64(&hdu.header, "BSCALE").unwrap_or(1.0);
@@ -330,7 +338,7 @@ pub(crate) fn decode_image_hdu(
     let mut warnings: Vec<Warning> = Vec::new();
     let blank = resolve_blank(hdu.index, &hdu.header, bitpix, strict, &mut warnings)?;
 
-    let n = pixel_count;
+    let n = selection.len();
     let (data, stats, scaling) = match options.output {
         OutputType::F32 => {
             let p = physical::<f32>(raw, bitpix, n, blank, bzero, bscale);
@@ -364,6 +372,7 @@ pub(crate) fn decode_image_hdu(
         }
         OutputType::Native => {}
     }
+    update_header(&mut header, &selection);
 
     Ok(Image {
         index: hdu.index,

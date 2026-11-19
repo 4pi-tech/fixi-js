@@ -18,7 +18,15 @@ use crate::error::{Error, Warning};
 use crate::hdu::Compression;
 use crate::header::{Header, Value};
 use crate::image::{Image, OutputType, PixelData, PixelStats, ReadOptions};
+use crate::region::{update_header, Selection};
 use dither::{Dither, ZERO_VALUE};
+
+#[cfg(test)]
+thread_local! {
+    /// Tiles decompressed on this thread (tests: partial reads must skip
+    /// the others).
+    pub(crate) static TILES_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Compression codec (`ZCMPTYPE`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,6 +446,11 @@ pub(crate) fn decode(
     let kw_zzero = hdu.header.get("ZZERO").and_then(Value::as_f64);
     let kw_zblank = int(&hdu.header, "ZBLANK");
 
+    // Region / stride (spec 7): only the tiles that hold a selected pixel
+    // are decompressed, and only selected pixels are scattered and counted.
+    let selection = Selection::resolve(index, &info.znaxis, options.region.as_ref(), options.stride.as_deref())?;
+    let out_len = selection.len();
+
     // Native on a float image returns its physical floats in ZBITPIX's type
     // (the stored quantized integers mean nothing on their own).
     let output = options.output;
@@ -456,11 +469,11 @@ pub(crate) fn decode(
         Some(v)
     }
     let mut image = if native_raw {
-        alloc(pixel_count, 0i64).map(Sink::Raw)
+        alloc(out_len, 0i64).map(Sink::Raw)
     } else if wide {
-        alloc(pixel_count, 0f64).map(Sink::F64)
+        alloc(out_len, 0f64).map(Sink::F64)
     } else {
-        alloc(pixel_count, 0f32).map(Sink::F32)
+        alloc(out_len, 0f32).map(Sink::F32)
     }
     .ok_or_else(|| overflow("image allocation"))?;
     // cfitsio rounds unquantized values through f32 for 32-bit images when
@@ -471,13 +484,17 @@ pub(crate) fn decode(
     let mut stats = PixelStats::new();
     let mut blank_count = 0usize;
 
-    let mut strides = vec![1usize; ndim];
-    for d in 1..ndim {
-        strides[d] = strides[d - 1] * info.znaxis[d - 1];
-    }
-
+    // A full read counts statistics while decoding each tile and copies
+    // whole rows (as before spec 7); a partial read flags BLANK pixels and
+    // counts at scatter time, over the selected pixels only.
+    let full = selection.is_full();
     let mut values_buf: Vec<f64> = Vec::new();
+    let mut blank_buf: Vec<bool> = Vec::new();
     let mut raw_buf: Vec<i64> = Vec::new();
+    // Selected pixels of a tile along each axis: an arithmetic progression,
+    // (first index in the tile, first index in the output, count); the
+    // tile index then steps by `selection.step[d]`, the output index by 1.
+    let mut picks: Vec<(usize, usize, usize)> = vec![(0, 0, 0); ndim];
     for t in 0..tile_count {
         // Tile origin and size.
         let mut rem = t;
@@ -491,6 +508,20 @@ pub(crate) fn decode(
         }
         let tile_pixels: usize = size.iter().product();
 
+        for d in 0..ndim {
+            let (s0, step, count) = (selection.start[d], selection.step[d], selection.count[d]);
+            let first = start[d].max(s0).saturating_sub(s0).div_ceil(step);
+            // Last selected index below the tile's end, exclusive.
+            let end = (start[d] + size[d]).saturating_sub(s0).div_ceil(step).min(count);
+            let n = end.saturating_sub(first);
+            picks[d] = if n == 0 { (0, 0, 0) } else { (s0 + first * step - start[d], first, n) };
+        }
+        if picks.iter().any(|p| p.2 == 0) {
+            continue;
+        }
+        #[cfg(test)]
+        TILES_DECODED.with(|c| c.set(c.get() + 1));
+
         let raw = tile_raw(&table, &columns, info, t, &size)?;
         if raw.len() != tile_pixels {
             return Err(decompression(
@@ -503,22 +534,35 @@ pub(crate) fn decode(
         // Physical values of the tile (or, for native integers, the stored
         // ones).
         values_buf.clear();
+        blank_buf.clear();
         raw_buf.clear();
         match raw {
             Raw::Ints(v) if native_raw => raw_buf.extend(v),
-            Raw::Floats(v) => values_buf.extend(v.into_iter().map(|f| stats.record64(bzero + bscale * f))),
+            Raw::Floats(v) if full => values_buf.extend(v.into_iter().map(|f| stats.record64(bzero + bscale * f))),
+            Raw::Floats(v) => {
+                values_buf.extend(v.into_iter().map(|f| bzero + bscale * f));
+                blank_buf.resize(values_buf.len(), false);
+            }
             Raw::Ints(v) if info.zbitpix > 0 => {
                 let null = match columns.zblank {
                     Some(c) => Some(table.integer(t, c)?),
                     None => kw_zblank.or(blank),
                 };
-                for i in v {
-                    if Some(i) == null {
-                        blank_count += 1;
-                        stats.nan_count += 1;
-                        values_buf.push(f64::NAN);
-                    } else {
-                        values_buf.push(stats.record64(bzero + bscale * i as f64));
+                if full {
+                    for i in v {
+                        if Some(i) == null {
+                            blank_count += 1;
+                            stats.nan_count += 1;
+                            values_buf.push(f64::NAN);
+                        } else {
+                            values_buf.push(stats.record64(bzero + bscale * i as f64));
+                        }
+                    }
+                } else {
+                    for i in v {
+                        let is_null = Some(i) == null;
+                        blank_buf.push(is_null);
+                        values_buf.push(if is_null { f64::NAN } else { bzero + bscale * i as f64 });
                     }
                 }
             }
@@ -546,8 +590,12 @@ pub(crate) fn decode(
                 for i in v {
                     let r = dither.as_mut().map(Dither::next);
                     if Some(i) == null {
-                        blank_count += 1;
-                        stats.nan_count += 1;
+                        if full {
+                            blank_count += 1;
+                            stats.nan_count += 1;
+                        } else {
+                            blank_buf.push(true);
+                        }
                         values_buf.push(f64::NAN);
                         continue;
                     }
@@ -565,39 +613,68 @@ pub(crate) fn decode(
                     };
                     // Rounded through f32 for 32-bit images, as cfitsio does.
                     let f = if round32 { f as f32 as f64 } else { f };
-                    values_buf.push(stats.record64(bzero + bscale * f));
+                    if full {
+                        values_buf.push(stats.record64(bzero + bscale * f));
+                    } else {
+                        blank_buf.push(false);
+                        values_buf.push(bzero + bscale * f);
+                    }
                 }
             }
         }
 
-        // Scatter: runs of size[0] pixels along axis 1.
-        let runs = tile_pixels / size[0].max(1);
-        let mut coord = vec![0usize; ndim];
-        for run in 0..runs {
-            let mut base = start[0];
+        // Scatter the selected pixels; statistics over those only.
+        let mut odometer = vec![0usize; ndim];
+        loop {
+            let (mut tile_base, mut out_base) = (0usize, 0usize);
+            let (mut tile_stride, mut out_stride) = (size[0], selection.count[0]);
             for d in 1..ndim {
-                base += (start[d] + coord[d]) * strides[d];
+                let (local0, out0, _) = picks[d];
+                tile_base += (local0 + odometer[d] * selection.step[d]) * tile_stride;
+                out_base += (out0 + odometer[d]) * out_stride;
+                tile_stride *= size[d];
+                out_stride *= selection.count[d];
             }
-            let span = run * size[0]..(run + 1) * size[0];
-            let dst = base..base + size[0];
+            // One output type per image: matched once per row, not per pixel.
+            let (local0, out0, len) = picks[0];
+            let row = Row {
+                tile: tile_base + local0,
+                out: out_base + out0,
+                len,
+                step: selection.step[0],
+            };
             match &mut image {
-                Sink::F32(out) => out[dst]
+                Sink::Raw(dst) => {
+                    for k in 0..len {
+                        dst[row.out + k] = raw_buf[row.tile + k * row.step];
+                    }
+                }
+                // Full read: statistics already counted, rows copied whole.
+                Sink::F32(dst) if full => dst[row.out..row.out + len]
                     .iter_mut()
-                    .zip(&values_buf[span])
+                    .zip(&values_buf[row.tile..row.tile + len])
                     .for_each(|(o, &v)| *o = v as f32),
-                Sink::F64(out) => out[dst].copy_from_slice(&values_buf[span]),
-                Sink::Raw(out) => out[dst].copy_from_slice(&raw_buf[span]),
+                Sink::F64(dst) if full => {
+                    dst[row.out..row.out + len].copy_from_slice(&values_buf[row.tile..row.tile + len])
+                }
+                Sink::F32(dst) => scatter_row(dst, row, (&values_buf, &blank_buf), (&mut stats, &mut blank_count), |v| v as f32),
+                Sink::F64(dst) => scatter_row(dst, row, (&values_buf, &blank_buf), (&mut stats, &mut blank_count), |v| v),
             }
-            for d in 1..ndim {
-                coord[d] += 1;
-                if coord[d] < size[d] {
+            let mut d = 1;
+            while d < ndim {
+                odometer[d] += 1;
+                if odometer[d] < picks[d].2 {
                     break;
                 }
-                coord[d] = 0;
+                odometer[d] = 0;
+                d += 1;
+            }
+            if d >= ndim {
+                break;
             }
         }
     }
-    let (mut min, mut max) = stats.bounds(pixel_count);
+    let (mut min, mut max) = stats.bounds(out_len);
     let mut scaling = None;
     let mut nan_count = stats.nan_count;
     let data = match image {
@@ -605,7 +682,7 @@ pub(crate) fn decode(
         Sink::F64(v) => PixelData::F64(v),
         Sink::Raw(v) => {
             let unsigned = unsigned_convention(info.zbitpix, bzero, bscale, &cards);
-            let (data, s, sc) = native_ints(v.into_iter(), info.zbitpix, pixel_count, native_null, bzero, bscale, unsigned);
+            let (data, s, sc) = native_ints(v.into_iter(), info.zbitpix, out_len, native_null, bzero, bscale, unsigned);
             (min, max, nan_count, blank_count) = s;
             scaling = sc;
             data
@@ -627,11 +704,9 @@ pub(crate) fn decode(
         }
         OutputType::Native => {}
     }
+    update_header(&mut header, &selection);
 
-    let mut shape = info.znaxis.clone();
-    if shape.len() < 2 {
-        shape.push(1);
-    }
+    let shape = selection.out_shape();
 
     Ok(Image {
         index,
@@ -652,6 +727,39 @@ pub(crate) fn decode(
         compression: Some(info.public()),
         compressed_header: Some(Header::new(hdu.header.clone(), hdu.cards.clone())),
     })
+}
+
+/// A row of selected pixels: `len` of them, from `tile` every `step` in the
+/// tile buffer, to `out` onwards in the output.
+#[derive(Clone, Copy)]
+struct Row {
+    tile: usize,
+    out: usize,
+    len: usize,
+    step: usize,
+}
+
+/// Writes one row of selected tile pixels into the output, counting BLANK
+/// pixels and recording statistics over those pixels only.
+#[inline(always)]
+fn scatter_row<E: Copy>(
+    dst: &mut [E],
+    row: Row,
+    (values, blanks): (&[f64], &[bool]),
+    (stats, blank_count): (&mut PixelStats, &mut usize),
+    convert: impl Fn(f64) -> E,
+) {
+    for (k, slot) in dst[row.out..row.out + row.len].iter_mut().enumerate() {
+        let ti = row.tile + k * row.step;
+        let v = if blanks[ti] {
+            *blank_count += 1;
+            stats.nan_count += 1;
+            f64::NAN
+        } else {
+            stats.record64(values[ti])
+        };
+        *slot = convert(v);
+    }
 }
 
 /// Raw values of tile `t` (0-based), from whichever column holds it.

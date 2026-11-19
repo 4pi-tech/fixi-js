@@ -10,6 +10,7 @@ use crate::hdu::{Hdu, HduKind};
 use crate::header::{Header, Value as HeaderValue};
 use crate::image::{Image, OutputType, PixelData, ReadOptions};
 use crate::pixels::{self, Mode, Out, Pixels};
+use crate::region::{update_header, Selection};
 use crate::VALID_BITPIX;
 
 pub(crate) const XISF_SIGNATURE: &[u8; 8] = b"XISF0100";
@@ -760,16 +761,35 @@ pub(crate) fn decode_image(
 
     // Samples of this channel: a contiguous plane (Planar, the default), or
     // every `channels`-th sample (Normal, pixel-interleaved).
-    let pixels = if interleaved {
-        let samples = pixel_bytes[..total_pixels * bps]
-            .chunks_exact(bps)
-            .skip(channel_index)
-            .step_by(channels);
-        decode_samples(samples, &info, little_endian, plane_pixels, options.output)
-    } else {
-        let start = channel_index * plane_pixels * bps;
-        let samples = pixel_bytes[start..start + plane_pixels * bps].chunks_exact(bps);
-        decode_samples(samples, &info, little_endian, plane_pixels, options.output)
+    // Region / stride (spec 7). The block is already decoded whole (a
+    // compressed block cannot be read in part); only the selected samples
+    // are converted.
+    let selection = Selection::resolve(logical_index, &[width, height], options.region.as_ref(), options.stride.as_deref())?;
+    let n = selection.len();
+    let output = options.output;
+    let pixels = match (interleaved, selection.is_full()) {
+        (true, true) => {
+            let samples = pixel_bytes[..total_pixels * bps]
+                .chunks_exact(bps)
+                .skip(channel_index)
+                .step_by(channels);
+            decode_samples(samples, &info, little_endian, n, output)
+        }
+        (false, true) => {
+            let start = channel_index * plane_pixels * bps;
+            let samples = pixel_bytes[start..start + plane_pixels * bps].chunks_exact(bps);
+            decode_samples(samples, &info, little_endian, n, output)
+        }
+        (true, false) => {
+            let at = |i: usize| (i * channels + channel_index) * bps;
+            let samples = selection.indices().map(|i| &pixel_bytes[at(i)..at(i) + bps]);
+            decode_samples(samples, &info, little_endian, n, output)
+        }
+        (false, false) => {
+            let base = channel_index * plane_pixels;
+            let samples = selection.indices().map(|i| &pixel_bytes[(base + i) * bps..(base + i + 1) * bps]);
+            decode_samples(samples, &info, little_endian, n, output)
+        }
     }
     .map_err(Error::Xisf)?;
     let (image_data, (min, max, nan_count)) = pixels;
@@ -813,6 +833,10 @@ pub(crate) fn decode_image(
         }
     }
 
+    let mut header = Header::new(header, Vec::new());
+    update_header(&mut header, &selection);
+    let header = header.values().clone();
+
     let mut cards = image.cards.clone();
     cards.insert(0, format!("{:<8}= {:>20}", "BITPIX", -32));
     cards.insert(0, format!("{:<8}= {:>20}", "SIMPLE", "T"));
@@ -824,7 +848,7 @@ pub(crate) fn decode_image(
         extname,
         format: Format::Xisf,
         naxis: 2,
-        shape: vec![width, height],
+        shape: selection.out_shape(),
         output: options.output,
         data: image_data,
         scaling: None,
@@ -1400,6 +1424,53 @@ mod tests {
         assert!((r.data.f32()[0] - 10.0).abs() < f32::EPSILON);
         assert!((g.data.f32()[1] - 21.0).abs() < f32::EPSILON);
         assert!((b.data.f32()[3] - 33.0).abs() < f32::EPSILON);
+    }
+
+    /// Regions and strides in both storage layouts select the same pixels
+    /// as slicing the full channel (spec 7).
+    #[test]
+    fn regions_in_planar_and_interleaved_storage() {
+        // 5 x 4 RGB, UInt16 little-endian; channel c, pixel (x, y) holds
+        // 1000 c + 10 y + x.
+        let (w, h) = (5usize, 4usize);
+        let value = |c: usize, x: usize, y: usize| (1000 * c + 10 * y + x) as u16;
+        for storage in ["Planar", "Normal"] {
+            let mut pixels = Vec::new();
+            if storage == "Planar" {
+                for c in 0..3 {
+                    for y in 0..h {
+                        for x in 0..w {
+                            pixels.extend(value(c, x, y).to_le_bytes());
+                        }
+                    }
+                }
+            } else {
+                for y in 0..h {
+                    for x in 0..w {
+                        for c in 0..3 {
+                            pixels.extend(value(c, x, y).to_le_bytes());
+                        }
+                    }
+                }
+            }
+            let mut spec = ImageSpec::gray("5:4:3", "UInt16", &pixels);
+            spec.color_space = "RGB";
+            let attrs = format!(" pixelStorage=\"{}\"", storage);
+            spec.extra_attrs = &attrs;
+            let xisf = build_xisf(&[spec]);
+            let parsed = parse_xisf(&xisf, true).expect("parse");
+            for c in 0..3 {
+                let options = ReadOptions::output(OutputType::Native)
+                    .with_region(crate::Region::new(vec![1, 1], vec![5, 4]))
+                    .with_stride(vec![2, 1]);
+                let image = decode_image(&xisf, &parsed, c, &options).expect("region");
+                let want: Vec<u16> = (1..4).flat_map(|y| [1, 3].map(move |x| value(c, x, y))).collect();
+                assert_eq!(image.data, PixelData::U16(want), "{storage} channel {c}");
+                assert_eq!(image.shape, vec![2, 3]);
+                assert_eq!(image.header.get("NAXIS1"), Some(&HeaderValue::Int(2)));
+                assert_eq!((image.min, image.max), (value(c, 1, 1) as f64, value(c, 3, 3) as f64));
+            }
+        }
     }
 
     #[test]

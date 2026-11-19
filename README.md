@@ -17,6 +17,11 @@ for JS9 integration.
 - TypeScript runtime and JS9 adapter layer are implemented in `src/*.ts`.
 - Each source is copied into WASM memory once and parsed once; repeated
   `extractHDU` calls on the same source reuse that document.
+- Partial reads: a box, a cube plane, rows, a decimated thumbnail
+  (`Fixi.readImage` options, `ReadOptions::region` / `stride` and
+  `Document::read_thumbnail` in Rust). Tile-compressed images decompress
+  only the tiles that intersect the region; XISF blocks that are themselves
+  compressed must still be inflated whole (a format constraint).
 - Pixels can be read in double precision or in their stored type
   (`Fixi.readImage`, `OutputType` in Rust); the JS9 path keeps receiving
   `Float32Array`, unchanged. `computeZscale` / `computeStarMetrics` keep a
@@ -120,7 +125,11 @@ Global/browser object and CommonJS export: `Fixi`
   unsigned 16-bit convention, `Int32Array`, `BigInt64Array` /
   `BigUint64Array` for `BITPIX = 64`, the XISF sample format, ...), with
   `scaling: { bzero, bscale, blank }` saying what is left to apply.
-  `hduIndex` omitted: the first image HDU.
+  `hduIndex` omitted: the first image HDU. `region: { start, end }`
+  (0-based, end exclusive, NAXIS1 first; `null` ends mean "to the end"),
+  `stride: [...]` and `thumbnail: maxSide` read part of the image: only the
+  needed bytes, or tiles of a compressed image, are decoded, and the
+  returned header's `NAXISn`, WCS and `LTV` / `LTM` describe that part.
 - `Fixi.createRustWasmAdapter()`
 - `Fixi.configureForJS9(adapter, cfg)`
 - `Fixi.registerCompressionDecoder(name, decoderFn)`

@@ -46,3 +46,9 @@ All fixtures were copied from local source files under:
   the CHECKSUM card, so regenerating rewrites those cards in every file.
   `int16.hcomp.s4.smooth.fits.fz` is `int16.hcomp.s4.fits.fz` with
   `ZVAL2` (SMOOTH) patched to 1, since fpack never writes it.
+- `fits/cube-5.fits`: synthetic 40 x 30 x 5 cube (BITPIX 16, BZERO 32768,
+  TAN WCS); plane k holds `1000 + 100 k + x + 40 y`. Built by
+  `makeCubeFITS()` in `test/helpers/fits-builders.js`, written by
+  `node test/data/scripts/make-blank-i16.js`.
+  `compressed/tiles/cube.rice.fits.fz` is that cube packed in 16 x 12 x 1
+  tiles (`make-fpack-fixtures.sh`).

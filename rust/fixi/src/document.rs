@@ -3,7 +3,8 @@
 use crate::error::{Error, Warning};
 use crate::fits;
 use crate::hdu::Hdu;
-use crate::image::{Image, ReadOptions};
+use crate::image::{Image, OutputType, ReadOptions};
+use crate::region::Region;
 #[cfg(feature = "xisf")]
 use crate::xisf;
 
@@ -166,6 +167,38 @@ impl Document {
                 xisf::decode_image(&self.bytes, parsed, index, options)
             }
         }
+    }
+}
+
+impl Document {
+    /// A preview of HDU `index` at most `max_side` pixels on its longer
+    /// side: the same stride on both axes (nearest sample, no averaging),
+    /// plane 0 of a cube. Only the needed bytes (or tiles) are decoded.
+    pub fn read_thumbnail(&self, index: usize, max_side: usize) -> Result<Image, Error> {
+        self.read_thumbnail_as(index, max_side, OutputType::F32)
+    }
+
+    /// [`Document::read_thumbnail`] in the representation `output`.
+    pub fn read_thumbnail_as(&self, index: usize, max_side: usize, output: OutputType) -> Result<Image, Error> {
+        if max_side == 0 {
+            return Err(Error::InvalidArgument("thumbnail size must be positive".to_string()));
+        }
+        let hdu = self.hdus.get(index).ok_or(Error::IndexOutOfRange {
+            index,
+            count: self.hdus.len(),
+        })?;
+        let shape = &hdu.shape;
+        let longer = shape.iter().take(2).copied().max().unwrap_or(1);
+        let step = longer.div_ceil(max_side).max(1);
+        let mut options = ReadOptions::output(output).with_stride(vec![step, step]);
+        if shape.len() > 2 {
+            let start = vec![0; shape.len()];
+            let mut end = vec![1; shape.len()];
+            end[0] = usize::MAX;
+            end[1] = usize::MAX;
+            options = options.with_region(Region::new(start, end));
+        }
+        self.read_image(index, &options)
     }
 }
 

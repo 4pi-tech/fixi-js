@@ -128,6 +128,43 @@ function makeBlankI16FITS() {
   return Buffer.concat([header, padded]);
 }
 
+// 40 x 30 x 5 BITPIX = 16 cube, BZERO 32768: plane k holds
+// 1000 + 100 k + x + 40 y, so every pixel says where it comes from. TAN WCS
+// on the first two axes for the sub-image WCS tests.
+function makeCubeFITS() {
+  const [w, h, d] = [40, 30, 5];
+  const header = buildHeader([
+    fitLogicalCard("SIMPLE", true),
+    fitIntCard("BITPIX", 16),
+    fitIntCard("NAXIS", 3),
+    fitIntCard("NAXIS1", w),
+    fitIntCard("NAXIS2", h),
+    fitIntCard("NAXIS3", d),
+    fitIntCard("BZERO", 32768),
+    fitStringCard("CTYPE1", "RA---TAN"),
+    fitStringCard("CTYPE2", "DEC--TAN"),
+    fitIntCard("CRVAL1", "150.5"),
+    fitIntCard("CRVAL2", "-30.25"),
+    fitIntCard("CRPIX1", "20.5"),
+    fitIntCard("CRPIX2", "15.5"),
+    fitIntCard("CD1_1", "-0.0002"),
+    fitIntCard("CD1_2", "0.00001"),
+    fitIntCard("CD2_1", "0.00002"),
+    fitIntCard("CD2_2", "0.0002"),
+    fitStringCard("OBJECT", "fixi cube fixture")
+  ]);
+  const data = Buffer.alloc(w * h * d * 2);
+  for (let k = 0; k < d; k += 1) {
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        data.writeInt16BE(1000 + 100 * k + x + 40 * y - 32768, ((k * h + y) * w + x) * 2);
+      }
+    }
+  }
+  const padded = Buffer.concat([data, Buffer.alloc((2880 - (data.length % 2880)) % 2880)]);
+  return Buffer.concat([header, padded]);
+}
+
 function sumInt32Array(values) {
   let total = 0;
   for (let i = 0; i < values.length; i += 1) {
@@ -160,6 +197,7 @@ function makeSimpleWcsHeaderText() {
 
 module.exports = {
   BLANK_I16_INDEXES,
+  makeCubeFITS,
   makeBlankI16FITS,
   makeSimpleWcsHeaderText,
   makeSyntheticImageFITS,

@@ -214,3 +214,91 @@ fn every_fixture_matches_cfitsio() {
     assert!(natives >= 10, "only {natives} integer images compared in native output");
     eprintln!("cfitsio cross-check: {images} image HDUs identical");
 }
+
+/// cfitsio's `fits_read_subset` (TDOUBLE, NaN for undefined pixels) of the
+/// box `start..end` every `step` pixels, 0-based / end exclusive like fixi.
+fn cfitsio_subset(file: &mut FitsFile, index: usize, start: &[usize], end: &[usize], step: &[usize]) -> Vec<f64> {
+    let n = start.len();
+    let mut blc: Vec<std::os::raw::c_long> = start.iter().map(|&s| s as std::os::raw::c_long + 1).collect();
+    let mut trc: Vec<std::os::raw::c_long> = end.iter().map(|&e| e as std::os::raw::c_long).collect();
+    let mut inc: Vec<std::os::raw::c_long> = step.iter().map(|&s| s as std::os::raw::c_long).collect();
+    let count: usize = (0..n).map(|d| (end[d] - start[d]).div_ceil(step[d])).product();
+    let mut out = vec![0f64; count];
+    let (mut status, mut hdutype, mut anynul) = (0, 0, 0);
+    let mut nulval = f64::NAN;
+    // SAFETY: test-only FFI into cfitsio, buffers sized for the subset.
+    unsafe {
+        let raw = file.as_raw();
+        fitsio::sys::ffmahd(raw, index as i32 + 1, &mut hdutype, &mut status);
+        fitsio::sys::ffgsv(
+            raw,
+            82, // TDOUBLE
+            blc.as_mut_ptr(),
+            trc.as_mut_ptr(),
+            inc.as_mut_ptr(),
+            &mut nulval as *mut f64 as *mut std::os::raw::c_void,
+            out.as_mut_ptr() as *mut std::os::raw::c_void,
+            &mut anynul,
+            &mut status,
+        );
+    }
+    assert_eq!(status, 0, "cfitsio subset of HDU {index}: status {status}");
+    out
+}
+
+/// Partial reads (spec 7) against cfitsio's own subset reads: a box in the
+/// middle with stride 1, and the whole image with strides 3 / 2.
+#[test]
+fn regions_match_cfitsio_subsets() {
+    let mut compared = 0;
+    for path in fixtures() {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let doc = Document::from_bytes(fixi_bytes(&path), &ParseOptions::new(Compliance::Compat)).unwrap();
+        let mut file = FitsFile::open(&path).unwrap();
+        for hdu in doc.hdus() {
+            if !matches!(hdu.kind, HduKind::Image | HduKind::CompressedImage) {
+                continue;
+            }
+            let shape = hdu.shape.clone();
+            let n = shape.len();
+            let codec = hdu.compression.as_ref().map(|c| c.codec.clone());
+            let quantized = hdu.compression.as_ref().is_some_and(|c| c.quantize.is_some());
+            let mid = (
+                shape.iter().map(|&s| s / 4).collect::<Vec<_>>(),
+                shape.iter().map(|&s| (s * 3 / 4).max(s / 4 + 1)).collect::<Vec<_>>(),
+                vec![1; n],
+            );
+            let mut step = vec![3; n];
+            step[n - 1] = 2;
+            let strided = (vec![0; n], shape.clone(), step);
+            for (start, end, step) in [mid, strided] {
+                let at = format!("{name} HDU {} {start:?}..{end:?} step {step:?}", hdu.index);
+                let options = ReadOptions::output(OutputType::F64)
+                    .with_region(fixi::Region::new(start.clone(), end.clone()))
+                    .with_stride(step.clone());
+                let ours = doc.read_image(hdu.index, &options).unwrap_or_else(|e| panic!("{at}: {e}"));
+                let ours = ours.data.as_f64().unwrap();
+                let mut reference = cfitsio_subset(&mut file, hdu.index, &start, &end, &step);
+                if codec.as_deref() == Some("NOCOMPRESS") {
+                    // Same cfitsio 4.6 quirk as above: no BZERO on these tiles.
+                    let image = doc.read_image(hdu.index, &ReadOptions::default()).unwrap();
+                    let get = |k: &str| image.header.get(k).and_then(fixi::Value::as_f64);
+                    let (bzero, bscale) = (get("BZERO").unwrap_or(0.0), get("BSCALE").unwrap_or(1.0));
+                    reference.iter_mut().for_each(|v| *v = bzero + bscale * *v);
+                }
+                assert_eq!(ours.len(), reference.len(), "{at}: length");
+                for (i, (&a, &b)) in ours.iter().zip(&reference).enumerate() {
+                    if b.is_nan() {
+                        assert!(a.is_nan(), "{at}: pixel {i}");
+                    } else if a.to_bits() != b.to_bits() {
+                        let ulps = (a.to_bits() as i64 - b.to_bits() as i64).abs();
+                        assert!(quantized && ulps <= 1, "{at}: pixel {i}: fixi {a}, cfitsio {b}");
+                    }
+                }
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared >= 60, "only {compared} subsets compared");
+    eprintln!("cfitsio subsets: {compared} region reads identical");
+}

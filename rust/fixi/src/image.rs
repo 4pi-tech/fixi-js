@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use crate::document::Format;
 use crate::error::Warning;
 use crate::hdu::Compression;
+use crate::region::Region;
 use crate::header::{Header, Value};
 
 /// Pixel representation returned by [`crate::Document::read_image`].
@@ -31,12 +32,32 @@ pub enum OutputType {
 pub struct ReadOptions {
     /// Pixel representation (default [`OutputType::F32`]).
     pub output: OutputType,
+    /// Read only this box (default: the whole image).
+    pub region: Option<Region>,
+    /// Keep every n-th pixel along each axis (decimation, nearest sample;
+    /// default 1). Axes not listed keep every pixel.
+    pub stride: Option<Vec<usize>>,
 }
 
 impl ReadOptions {
     /// Options returning pixels as `output`.
     pub fn output(output: OutputType) -> Self {
-        Self { output }
+        Self {
+            output,
+            ..Self::default()
+        }
+    }
+
+    /// The same options, reading only `region`.
+    pub fn with_region(mut self, region: Region) -> Self {
+        self.region = Some(region);
+        self
+    }
+
+    /// The same options, keeping every `stride[d]`-th pixel along axis `d`.
+    pub fn with_stride(mut self, stride: Vec<usize>) -> Self {
+        self.stride = Some(stride);
+        self
     }
 }
 
@@ -202,7 +223,8 @@ pub struct Image {
     pub format: Format,
     /// `NAXIS` of the source HDU.
     pub naxis: usize,
-    /// Axis lengths, `NAXIS1` first, padded with 1 to at least two axes.
+    /// Axis lengths of the returned pixels (the region / stride applied),
+    /// `NAXIS1` first, padded with 1 to at least two axes.
     pub shape: Vec<usize>,
     /// The representation asked for.
     pub output: OutputType,
@@ -221,7 +243,10 @@ pub struct Image {
     pub blank_count: usize,
     /// NaN pixels in `data` (for F32 / F64, `blank_count` included).
     pub nan_count: usize,
-    /// Header of the returned image. F32: `BITPIX = -32`, original in
+    /// Header of the returned image. For a region or stride, `NAXISn`, the
+    /// WCS (`CRPIXn`, `CDi_j` / `CDELTn`, alternates included) and IRAF's
+    /// `LTVn` / `LTMn_n` describe the sub-image; the raw `cards` stay those
+    /// of the file. F32: `BITPIX = -32`, original in
     /// `FIXI_ORIG_BITPIX`, the rest as in the file (JS9 has always received
     /// that). F64: `BITPIX = -64` and `BZERO` / `BSCALE` / `BLANK` removed,
     /// since they have been applied. Native: as in the file.

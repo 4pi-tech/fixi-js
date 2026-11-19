@@ -53,6 +53,11 @@ node -e '
   fs.writeFileSync(dst, b);
 ' "$out/int16.hcomp.s4.fits.fz" "$out/int16.hcomp.s4.smooth.fits.fz"
 
+# A 40 x 30 x 5 cube (test/data/fits/cube-5.fits) in 16 x 12 x 1 tiles,
+# for partial reads of compressed cubes.
+cp "$here/../fits/cube-5.fits" "$src/cube-5.fits"
+pack cube.rice.fits.fz         cube-5.fits -r -t 16,12,1
+
 # PLIO_1 (positive integer masks).
 pack mask.plio.fits.fz         mask-i16.fits -p
 

@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 
 use fixi::{
     Compliance, Document, Error, Format, Hdu, Header, Image, OutputType, ParseOptions, PixelData,
-    ReadOptions, StarMetrics, StarMetricsOptions, Value, Warning, ZscaleOptions,
+    ReadOptions, Region, StarMetrics, StarMetricsOptions, Value, Warning, ZscaleOptions,
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value as Json};
@@ -223,16 +223,24 @@ pub extern "C" fn fixi_doc_read_image(
             );
         }
     }
-    let mut options = ReadOptions::default();
+    let mut request = ImageRequest {
+        options: ReadOptions::default(),
+        thumbnail: None,
+    };
     if opts_len > 0 {
         // SAFETY: the caller wrote `opts_len` bytes at `opts_ptr`.
         let raw = unsafe { std::slice::from_raw_parts(opts_ptr, opts_len) };
         match read_options(raw) {
-            Ok(parsed) => options = parsed,
+            Ok(parsed) => request = parsed,
             Err(message) => return fail(err_out, ERR_INVALID_ARGUMENT, "invalid_argument", message),
         }
     }
-    let result = DOCS.with(|t| t.borrow().get(doc).map(|doc| doc.read_image(index, &options)));
+    let result = DOCS.with(|t| {
+        t.borrow().get(doc).map(|doc| match request.thumbnail {
+            Some(side) => doc.read_thumbnail_as(index, side, request.options.output),
+            None => doc.read_image(index, &request.options),
+        })
+    });
     match result {
         None => fail(
             err_out,
@@ -245,8 +253,16 @@ pub extern "C" fn fixi_doc_read_image(
     }
 }
 
-/// `{"output": "f32" | "f64" | "native"}`; unknown fields are ignored.
-fn read_options(raw: &[u8]) -> Result<ReadOptions, String> {
+/// Image read options, from the JSON of `fixi_doc_read_image`:
+/// `{"output": "f32" | "f64" | "native", "region": {"start": [..], "end":
+/// [..]}, "stride": [..], "thumbnail": max_side}`. In `end`, `null` means
+/// "to the end of the axis". Unknown fields are ignored.
+struct ImageRequest {
+    options: ReadOptions,
+    thumbnail: Option<usize>,
+}
+
+fn read_options(raw: &[u8]) -> Result<ImageRequest, String> {
     let map: Map<String, Json> =
         serde_json::from_slice(raw).map_err(|_| "options must be a JSON object".to_string())?;
     let output = match map.get("output") {
@@ -259,7 +275,46 @@ fn read_options(raw: &[u8]) -> Result<ReadOptions, String> {
         },
         Some(other) => return Err(format!("output must be a string, got {}", other)),
     };
-    Ok(ReadOptions::output(output))
+    let mut options = ReadOptions::output(output);
+
+    let indices = |value: &Json, what: &str, open_ended: bool| -> Result<Vec<usize>, String> {
+        let items = value.as_array().ok_or_else(|| format!("{} must be an array", what))?;
+        items
+            .iter()
+            .map(|v| match v {
+                Json::Null if open_ended => Ok(usize::MAX),
+                v => v
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| format!("{} must hold non-negative integers, got {}", what, v)),
+            })
+            .collect()
+    };
+    match map.get("region") {
+        None | Some(Json::Null) => {}
+        Some(Json::Object(region)) => {
+            let start = indices(region.get("start").unwrap_or(&Json::Null), "region.start", false)?;
+            let end = indices(region.get("end").unwrap_or(&Json::Null), "region.end", true)?;
+            options = options.with_region(Region::new(start, end));
+        }
+        Some(other) => return Err(format!("region must be an object, got {}", other)),
+    }
+    match map.get("stride") {
+        None | Some(Json::Null) => {}
+        Some(value) => options = options.with_stride(indices(value, "stride", false)?),
+    }
+    let thumbnail = match map.get("thumbnail") {
+        None | Some(Json::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| format!("thumbnail must be a positive integer, got {}", v))?,
+        ),
+    };
+    if thumbnail.is_some() && (options.region.is_some() || options.stride.is_some()) {
+        return Err("thumbnail cannot be combined with region or stride".to_string());
+    }
+    Ok(ImageRequest { options, thumbnail })
 }
 
 // ---------------------------------------------------------------- images

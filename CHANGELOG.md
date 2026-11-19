@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.14.0
+
+Partial reads (spec 7, part 1): a box, cube planes, rows, decimation,
+thumbnails, without decoding the rest of the HDU.
+
+- `ReadOptions::region` (`Region::new(start, end)`, `Region::plane(k)`,
+  `Region::rows(y0, y1)`; 0-based, end exclusive, FITS axis order) and
+  `ReadOptions::stride` (nearest-sample decimation per axis);
+  `Document::read_thumbnail(index, max_side)` (and `read_thumbnail_as` for
+  another output type). Bounds are validated; an empty region is an error.
+- Uncompressed images copy out only the selected samples' bytes, then
+  decode them exactly like a whole image (every output type, BLANK,
+  scaling). Tile-compressed images decompress only the tiles that intersect
+  the selection. XISF selects from the decoded block (a compressed XISF
+  block must still be inflated whole). `min` / `max` / NaN and BLANK counts
+  cover the returned pixels only.
+- The returned header describes the sub-image: `NAXISn`, `CRPIXn` shifted
+  and divided by the stride, `CDi_j` columns (or `CDELTn`, added when only a
+  `PC` matrix is present) scaled by it, WCS alternates included, and IRAF's
+  `LTVn` / `LTMn_n` composed with any existing values.
+- WASM: `fixi_doc_read_image` options take `region` (`null` ends: "to the
+  end"), `stride` and `thumbnail`. TypeScript: `Fixi.readImage(source, hdu,
+  { region, stride, thumbnail, output })`.
+- Full reads are unchanged (bit for bit, and in speed: 82 MB RICE int16 in
+  ~300 ms, as before).
+- Tests: every image fixture and compression codec, in every output type,
+  against an independent slice of the full read; cube planes; a tile
+  counter (a 64 x 64 box of a 25-tile image decompresses 4 tiles);
+  thumbnails; XISF planar and interleaved; the sub-image WCS (to 1e-9 deg,
+  and through wcs-lite); cfitsio `fits_read_subset` gives identical values
+  on 64 region reads. New fixtures: `fits/cube-5.fits` and
+  `compressed/tiles/cube.rice.fits.fz`.
+- Not done: part 2 of the spec (lazy byte sources, so a file need not be
+  loaded whole into WASM memory), an optional separate PR.
+
 ## 0.13.0
 
 Native pixel types and f64 output (spec 3). The JS9 path is unchanged.

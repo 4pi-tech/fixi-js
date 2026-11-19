@@ -67,6 +67,8 @@ namespace FixiRuntime {
      * Float32Array, what extractHDU gives JS9), "f64" (Float64Array) or
      * "native" (the stored type: Uint16Array, Int32Array, BigInt64Array,
      * ...). `hduIndex` null / undefined: the first image HDU.
+     * `options.region` / `options.stride` / `options.thumbnail` read part of
+     * the image (the header's NAXISn and WCS then describe that part).
      */
     Fixi.readImage = function readImage(
       source: any,

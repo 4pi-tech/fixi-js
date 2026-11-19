@@ -489,6 +489,31 @@ namespace FixiWasmRuntime {
     }
   }
 
+  // JSON options for fixi_doc_read_image, or "" for a plain read.
+  function imageRequest(options?: FixiReadImageOptions): string {
+    if (!options) {
+      return "";
+    }
+    const out: any = {};
+    if (options.output) {
+      out.output = String(options.output);
+    }
+    if (options.region) {
+      // `end` entries that are null / undefined / Infinity mean "to the end".
+      const ends = (options.region.end || []).map((e: any) =>
+        e === null || e === undefined || e === Infinity ? null : e
+      );
+      out.region = { start: options.region.start || [], end: ends };
+    }
+    if (options.stride) {
+      out.stride = options.stride;
+    }
+    if (options.thumbnail) {
+      out.thumbnail = options.thumbnail;
+    }
+    return Object.keys(out).length ? JSON.stringify(out) : "";
+  }
+
   /** A FITS / XISF file copied once into WASM memory and parsed once. */
   export class WasmDocument {
     private handle: number;
@@ -535,11 +560,11 @@ namespace FixiWasmRuntime {
     /** `options.output`: "f32" (default), "f64" or "native". */
     readImageHandle(index: number, options?: FixiReadImageOptions): WasmImage {
       const exports = currentExports();
-      const output = options && options.output ? String(options.output) : "";
+      const request = imageRequest(options);
       const err = errOut();
       let img: number;
-      if (output) {
-        const json = new TextEncoder().encode(JSON.stringify({ output }));
+      if (request) {
+        const json = new TextEncoder().encode(request);
         const ptr = exports.fixi_alloc(json.length);
         try {
           new Uint8Array(exports.memory.buffer, ptr, json.length).set(json);

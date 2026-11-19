@@ -167,6 +167,20 @@ interface FixiReadImageOptions extends FixiInitOptions {
    * untouched; `scaling` says what is left to apply.
    */
   output?: FixiOutputType;
+  /**
+   * Read only this box (spec 7): 0-based, `end` exclusive, FITS axis order
+   * (NAXIS1 first). Axes not listed are read whole; an `end` of null means
+   * "to the end of the axis". Only the needed bytes, or tiles of a
+   * compressed image, are decoded.
+   */
+  region?: { start: number[]; end: Array<number | null> };
+  /** Keep every n-th pixel along each axis (nearest sample). */
+  stride?: number[];
+  /**
+   * A preview at most this many pixels on its longer side (same stride on
+   * both axes, plane 0 of a cube). Not combined with region / stride.
+   */
+  thumbnail?: number;
 }
 
 interface FixiScaling {

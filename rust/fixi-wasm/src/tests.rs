@@ -307,3 +307,44 @@ fn output_option_selects_the_pixel_type() {
     fixi_doc_close(doc);
 }
 
+#[test]
+fn region_stride_and_thumbnail_options() {
+    // 4 x 1 image: 1 2 3 4.
+    let (doc, _) = open(&small_fits(&[], &[1, 2, 3, 4]), true);
+    let pixels = |img: i32| {
+        let n = fixi_img_data_len(img);
+        // SAFETY: test-only; the image is alive.
+        unsafe { std::slice::from_raw_parts(fixi_img_data_ptr(img) as *const f32, n) }.to_vec()
+    };
+    let img = read_with(doc, r#"{"region":{"start":[1,0],"end":[null,1]}}"#).unwrap();
+    assert_eq!(pixels(img), vec![2.0, 3.0, 4.0]);
+    let meta = take_buf(fixi_img_meta(img));
+    assert_eq!(meta["axes"], json!([3, 1]));
+    assert_eq!(meta["header"]["NAXIS1"], 3);
+    assert_eq!(meta["header"]["LTV1"], -1.0);
+    fixi_img_free(img);
+
+    let img = read_with(doc, r#"{"stride":[2],"output":"f64"}"#).unwrap();
+    assert_eq!(take_buf(fixi_img_meta(img))["dtype"], "float64");
+    assert_eq!(fixi_img_data_len(img), 2);
+    fixi_img_free(img);
+
+    let img = read_with(doc, r#"{"thumbnail":2}"#).unwrap();
+    assert_eq!(pixels(img), vec![1.0, 3.0]);
+    fixi_img_free(img);
+
+    for bad in [
+        r#"{"region":{"start":[0],"end":[9]}}"#,
+        r#"{"region":{"start":[2],"end":[2]}}"#,
+        r#"{"region":[0,1]}"#,
+        r#"{"stride":[0]}"#,
+        r#"{"stride":[-1]}"#,
+        r#"{"thumbnail":0}"#,
+        r#"{"thumbnail":2,"stride":[2]}"#,
+    ] {
+        let code = read_with(doc, bad).unwrap_err()["code"].clone();
+        assert!(code == "invalid_argument", "{bad}: {code}");
+    }
+    fixi_doc_close(doc);
+}
+
