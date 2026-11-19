@@ -54,7 +54,7 @@ fn fixture_checksums_verify() {
     for path in fixtures() {
         let bytes = std::fs::read(&path).unwrap();
         let doc = Document::from_bytes(bytes.clone(), &ParseOptions::default()).unwrap();
-        let found: Vec<&str> = doc.verify_checksums().iter().map(|w| w.code).collect();
+        let found: Vec<&str> = doc.verify_checksums().unwrap().iter().map(|w| w.code).collect();
         // This one had ZVAL2 patched by hand after fpack wrote its CHECKSUM
         // (test/data/README.md): DATASUM still holds, CHECKSUM does not.
         // arc001.fts's CHECKSUM is stale too (fitsverify agrees).
@@ -76,7 +76,7 @@ fn fixture_checksums_verify() {
     let at = doc.hdus()[1].data_offset + 10;
     bytes[at] ^= 0x40;
     let doc = Document::from_bytes(bytes, &ParseOptions::default()).unwrap();
-    let codes: Vec<&str> = doc.verify_checksums().iter().map(|w| w.code).collect();
+    let codes: Vec<&str> = doc.verify_checksums().unwrap().iter().map(|w| w.code).collect();
     assert_eq!(codes, ["checksum_mismatch", "datasum_mismatch"]);
 }
 

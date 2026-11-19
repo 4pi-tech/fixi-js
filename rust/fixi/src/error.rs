@@ -77,6 +77,12 @@ pub enum Error {
     InvalidArgument(String),
     /// Malformed XISF document.
     Xisf(String),
+    /// A byte source could not deliver the bytes asked for (I/O error, a
+    /// range not loaded yet, a read past the end).
+    Source {
+        /// What went wrong.
+        reason: String,
+    },
     /// Malformed FITS structure not covered by a more specific variant.
     Fits {
         /// HDU being read.
@@ -102,6 +108,7 @@ impl Error {
             Error::InvalidArgument(_) => "invalid_argument",
             Error::Xisf(_) => "xisf",
             Error::Fits { .. } => "fits",
+            Error::Source { .. } => "source",
         }
     }
 }
@@ -166,6 +173,7 @@ impl fmt::Display for Error {
             Error::InvalidArgument(message) => write!(f, "invalid argument: {}", message),
             Error::Xisf(message) => write!(f, "XISF: {}", message),
             Error::Fits { hdu, reason } => write!(f, "FITS HDU {}: {}", hdu, reason),
+            Error::Source { reason } => write!(f, "byte source: {}", reason),
         }
     }
 }

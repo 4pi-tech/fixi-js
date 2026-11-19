@@ -22,6 +22,7 @@
     "src/rust-adapter-zscale.ts",
     "src/rust-adapter-source.ts",
     "src/rust-adapter-hdu.ts",
+    "src/fits-lazy.ts",
     "src/rust-adapter-montage.ts",
     "src/rust-adapter.ts",
     "src/fixi/core.ts",

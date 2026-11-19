@@ -79,7 +79,11 @@ pub(crate) struct Verified {
 /// Checks an HDU's `CHECKSUM` (over header and data blocks) and `DATASUM`
 /// (over the data blocks).
 pub(crate) fn verify(header_blocks: &[u8], data_blocks: &[u8], checksum: Option<&str>, datasum: Option<&str>) -> Verified {
-    let dsum = sum32(data_blocks, 0);
+    verify_with(header_blocks, sum32(data_blocks, 0), checksum, datasum)
+}
+
+/// [`verify`] with the data blocks' sum already computed (`dsum`).
+pub(crate) fn verify_with(header_blocks: &[u8], dsum: u32, checksum: Option<&str>, datasum: Option<&str>) -> Verified {
     let datasum = datasum.map(|d| d.trim().parse::<u64>().ok() == Some(dsum as u64));
     let checksum = checksum.map(|_| {
         let total = sum32(header_blocks, dsum);

@@ -99,6 +99,21 @@ namespace FixiRuntime {
     };
 
     /**
+     * Opens a FITS file without loading it whole (spec 7, part 2): headers
+     * are read block by block, then each read fetches only what it needs
+     * (the rows of a region, one compressed HDU, one table). `source` is a
+     * Blob / File, a byte array, or `{ size, read(start, end) }` resolving to
+     * those bytes (e.g. a Node file handle). XISF files are read whole, and
+     * gzip / bzip2-compressed files are not supported (inflate them first).
+     * The JS9 path (`extractHDU`, the adapter) is unchanged.
+     */
+    Fixi.open = function open(source: any, options?: FixiInitOptions): Promise<FixiLazy.Document> {
+      const strict =
+        FixiCore.normalizeComplianceMode(Fixi, options && options.fitsCompliance) === Fixi.COMPLIANCE_MODES.STRICT;
+      return FixiWasmRuntime.init(options).then(() => FixiLazy.Document.open(FixiLazy.reader(source), strict));
+    };
+
+    /**
      * Writes a FITS file (spec 8): the first HDU is the primary one (an
      * image, or empty when it has no `data`), the others image extensions.
      * Returns the file's bytes; warnings go to `options.warnings` if it is

@@ -70,6 +70,12 @@ namespace FixiWasmRuntime {
     fixi_blob_data_ptr(blob: number): number;
     fixi_blob_data_bytes(blob: number): number;
     fixi_blob_free(blob: number): number;
+    fixi_source_new(len: number): number;
+    fixi_source_supply(source: number, offset: number, ptr: number, len: number): number;
+    fixi_source_missing(source: number): number;
+    fixi_source_clear(source: number): number;
+    fixi_source_free(source: number): number;
+    fixi_doc_open_source(source: number, flags: number, errOut: number): number;
     fixi_writer_new(): number;
     fixi_writer_add(
       writer: number,
@@ -562,6 +568,55 @@ namespace FixiWasmRuntime {
   }
 
   /** A FITS / XISF file copied once into WASM memory and parsed once. */
+  /**
+   * Bytes of a lazily read file, supplied range by range (spec 7, part 2).
+   * See `FixiLazy` for the fetch-and-retry loop.
+   */
+  export class WasmSource {
+    private handle: number;
+
+    constructor(length: number) {
+      this.handle = check(currentExports().fixi_source_new(length), "invalid source length");
+    }
+
+    get id(): number {
+      if (!this.handle) {
+        throw new Error("source is closed");
+      }
+      return this.handle;
+    }
+
+    /** Copies `bytes` in as the file's bytes at `offset`. */
+    supply(offset: number, bytes: Uint8Array): void {
+      const exports = currentExports();
+      if (!bytes.length) return;
+      const ptr = exports.fixi_alloc(bytes.length);
+      try {
+        new Uint8Array(exports.memory.buffer, ptr, bytes.length).set(bytes);
+        check(exports.fixi_source_supply(this.id, offset, ptr, bytes.length), "cannot supply bytes");
+      } finally {
+        exports.fixi_dealloc(ptr, bytes.length);
+      }
+    }
+
+    /** Ranges `[start, end)` the last calls needed and did not have. */
+    missing(): Array<[number, number]> {
+      return JSON.parse(takeBuffer(check(currentExports().fixi_source_missing(this.id), "invalid source")));
+    }
+
+    /** Drops the supplied bytes; returns how many were held. */
+    clear(): number {
+      return currentExports().fixi_source_clear(this.id);
+    }
+
+    free(): void {
+      if (this.handle) {
+        currentExports().fixi_source_free(this.handle);
+        this.handle = 0;
+      }
+    }
+  }
+
   export class WasmDocument {
     private handle: number;
 
@@ -581,6 +636,16 @@ namespace FixiWasmRuntime {
       // fixi_doc_open owns the block from here on, success or not.
       const handle = check(
         exports.fixi_doc_open(ptr, bytes.length, strict ? 1 : 0, errOut()),
+        "unknown FITS parse error"
+      );
+      counters.documentsOpened += 1;
+      return new WasmDocument(handle);
+    }
+
+    /** A document reading through `source` (fails with code "source" until its header bytes are supplied). */
+    static openSource(source: WasmSource, strict: boolean): WasmDocument {
+      const handle = check(
+        currentExports().fixi_doc_open_source(source.id, strict ? 1 : 0, errOut()),
         "unknown FITS parse error"
       );
       counters.documentsOpened += 1;

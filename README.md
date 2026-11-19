@@ -17,6 +17,10 @@ for JS9 integration.
 - TypeScript runtime and JS9 adapter layer are implemented in `src/*.ts`.
 - Each source is copied into WASM memory once and parsed once; repeated
   `extractHDU` calls on the same source reuse that document.
+- Files can be opened without loading them whole (`Fixi.open(blob)`,
+  `Document::open(source)`): headers are read block by block, then each
+  read fetches only the bytes it needs (the rows of a region, one
+  compressed HDU, one table).
 - Partial reads: a box, a cube plane, rows, a decimated thumbnail
   (`Fixi.readImage` options, `ReadOptions::region` / `stride` and
   `Document::read_thumbnail` in Rust). Tile-compressed images decompress
@@ -140,6 +144,13 @@ Global/browser object and CommonJS export: `Fixi`
   `stride: [...]` and `thumbnail: maxSide` read part of the image: only the
   needed bytes, or tiles of a compressed image, are decoded, and the
   returned header's `NAXISn`, WCS and `LTV` / `LTM` describe that part.
+- `Fixi.open(source)`: a document read lazily from a `Blob` / `File`, a
+  byte array or `{ size, read(start, end) }` (a promise of those bytes).
+  `doc.hdus`, `doc.readImage(hdu, options)`, `doc.getHeader(hdu)`,
+  `doc.readTable(hdu)`, `doc.readColumn(hdu, column, options)`,
+  `doc.close()`; results as from the functions below. Only the needed
+  byte ranges are read (asynchronously, merged when close). XISF files are
+  read whole; gzip / bzip2 files are refused (inflate them first).
 - `Fixi.writeFITS(hdus, { warnings })`: a FITS file as a `Uint8Array`.
   Each HDU is `{ header, data, shape, bitpix, scaling, blank, checksum }`;
   the first is the primary HDU (empty without `data`), the others image

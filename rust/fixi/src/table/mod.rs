@@ -283,6 +283,11 @@ pub(crate) fn is_table_xtension(xtension: Option<&str>) -> Option<TableKind> {
 }
 
 impl<'a> Table<'a> {
+    /// The table kind of an HDU, if it is a table.
+    pub(crate) fn kind_of(hdu: &ParsedHdu) -> Option<TableKind> {
+        is_table_xtension(hdu.xtension.as_deref())
+    }
+
     pub(crate) fn open(bytes: &'a [u8], hdu: &ParsedHdu) -> Result<Table<'a>, Error> {
         let kind = is_table_xtension(hdu.xtension.as_deref())
             .ok_or(Error::NotATable { hdu: hdu.index })?;

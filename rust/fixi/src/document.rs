@@ -1,6 +1,10 @@
 //! Documents: a FITS or XISF file held in memory, parsed once.
 
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
 use crate::error::{Error, Warning};
+use crate::source::{read_range, ByteSource};
 use crate::fits;
 use crate::hdu::Hdu;
 use crate::header::Header;
@@ -60,6 +64,33 @@ enum Parsed {
     Xisf(xisf::ParsedXisf),
 }
 
+/// Where a document's bytes are.
+enum Storage {
+    /// The whole file, in memory ([`Document::from_bytes`]).
+    Memory(Vec<u8>),
+    /// A random-access source ([`Document::open`]); table data units, once
+    /// read, are kept here.
+    Lazy {
+        source: Box<dyn ByteSource>,
+        tables: Vec<OnceLock<Vec<u8>>>,
+    },
+}
+
+/// Bytes asked for ahead when scanning a header through a source: the
+/// header blocks, and often the next HDU's, in one fetch.
+const SCAN_PREFETCH: usize = 64 * 1024;
+
+/// Data read per step when checksumming through a source.
+const CHECKSUM_CHUNK: usize = 4 * 1024 * 1024;
+
+/// An HDU with its data unit at offset 0 (for decoding a data unit read
+/// out of a source).
+fn local(hdu: &fits::ParsedHdu) -> fits::ParsedHdu {
+    let mut h = hdu.clone();
+    h.data_offset = 0;
+    h
+}
+
 /// A FITS or XISF file, parsed once and queried many times.
 ///
 /// ```
@@ -74,7 +105,7 @@ enum Parsed {
 /// # Ok(()) }
 /// ```
 pub struct Document {
-    bytes: Vec<u8>,
+    storage: Storage,
     options: ParseOptions,
     format: Format,
     hdus: Vec<Hdu>,
@@ -90,9 +121,48 @@ impl Document {
             return Self::from_xisf(bytes, options);
         }
         let (parsed, warnings) = fits::parse_hdus(&bytes, options.strict())?;
+        Self::fits(Storage::Memory(bytes), parsed, warnings, options)
+    }
+
+    /// Opens a document without loading it whole (spec 7, part 2): headers
+    /// are read block by block and data units skipped, then each read
+    /// fetches only what it needs (the selected rows of an uncompressed
+    /// image, the data unit of a tile-compressed image or of a table; table
+    /// data stay loaded once read). An XISF file is read whole, its header
+    /// being an XML document; a gzip / bzip2-compressed file is not a
+    /// random-access source and must be inflated first.
+    pub fn open(source: impl ByteSource + 'static, options: &ParseOptions) -> Result<Self, Error> {
+        Self::open_boxed(Box::new(source), options)
+    }
+
+    /// [`Document::open`] for a boxed source.
+    pub fn open_boxed(source: Box<dyn ByteSource>, options: &ParseOptions) -> Result<Self, Error> {
+        let total = usize::try_from(source.len()).map_err(|_| Error::Source {
+            reason: format!("{} bytes do not fit this platform's address space", source.len()),
+        })?;
+        source.prepare(&[(0, total.min(SCAN_PREFETCH) as u64)])?;
+        let signature = read_range(&*source, 0, total.min(8) as u64)?;
+        if is_xisf(&signature) {
+            let all = read_range(&*source, 0, total as u64)?;
+            return Self::from_xisf(all, options);
+        }
+        let (parsed, warnings) = fits::parse_hdus_with(total, options.strict(), |offset, len| {
+            source.prepare(&[(offset as u64, (offset + len.max(SCAN_PREFETCH)).min(total) as u64)])?;
+            read_range(&*source, offset as u64, (offset + len) as u64).map(Cow::Owned)
+        })?;
+        let tables = parsed.iter().map(|_| OnceLock::new()).collect();
+        Self::fits(Storage::Lazy { source, tables }, parsed, warnings, options)
+    }
+
+    fn fits(
+        storage: Storage,
+        parsed: Vec<fits::ParsedHdu>,
+        warnings: Vec<Warning>,
+        options: &ParseOptions,
+    ) -> Result<Self, Error> {
         let hdus = parsed.iter().map(fits::ParsedHdu::to_hdu).collect();
         let mut doc = Self {
-            bytes,
+            storage,
             options: options.clone(),
             format: Format::Fits,
             hdus,
@@ -100,10 +170,23 @@ impl Document {
             warnings,
         };
         if options.verify_checksums {
-            let found = doc.verify_checksums();
+            let found = doc.verify_checksums()?;
             doc.warnings.extend(found);
         }
         Ok(doc)
+    }
+
+    /// The data unit of `hdu`: a slice of the file in memory, or read from
+    /// the source.
+    fn data_unit(&self, hdu: &fits::ParsedHdu) -> Result<Cow<'_, [u8]>, Error> {
+        let (start, end) = (hdu.data_offset, hdu.data_offset + hdu.data_length);
+        match &self.storage {
+            Storage::Memory(bytes) => Ok(Cow::Borrowed(&bytes[start..end])),
+            Storage::Lazy { source, .. } => {
+                source.prepare(&[(start as u64, end as u64)])?;
+                read_range(&**source, start as u64, end as u64).map(Cow::Owned)
+            }
+        }
     }
 
     #[cfg(feature = "xisf")]
@@ -111,7 +194,7 @@ impl Document {
         let parsed = xisf::parse_xisf(&bytes, options.strict()).map_err(Error::Xisf)?;
         let hdus = xisf::logical_hdus(&parsed);
         Ok(Self {
-            bytes,
+            storage: Storage::Memory(bytes),
             options: options.clone(),
             format: Format::Xisf,
             hdus,
@@ -143,9 +226,18 @@ impl Document {
         &self.hdus
     }
 
-    /// The whole file.
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+    /// The whole file, for a document held in memory; `None` for one
+    /// opened from a source ([`Document::open`]).
+    pub fn bytes(&self) -> Option<&[u8]> {
+        match &self.storage {
+            Storage::Memory(bytes) => Some(bytes),
+            Storage::Lazy { .. } => None,
+        }
+    }
+
+    /// Whether the document reads from a source rather than memory.
+    pub fn is_lazy(&self) -> bool {
+        matches!(self.storage, Storage::Lazy { .. })
     }
 
     /// Checks the `CHECKSUM` (whole HDU) and `DATASUM` (data) keywords of
@@ -153,10 +245,13 @@ impl Document {
     /// `datasum_mismatch` warning per failure, none when everything matches
     /// or nothing is declared. XISF documents have none (their block
     /// checksums are checked when a block is read).
-    pub fn verify_checksums(&self) -> Vec<Warning> {
+    ///
+    /// A document opened from a source reads the whole file for this, in
+    /// chunks; an error is a source that could not deliver it.
+    pub fn verify_checksums(&self) -> Result<Vec<Warning>, Error> {
         let mut out = Vec::new();
         let Parsed::Fits(hdus) = &self.parsed else {
-            return out;
+            return Ok(out);
         };
         for hdu in hdus {
             let checksum = hdu.header.get("CHECKSUM").and_then(|v| v.as_str());
@@ -167,9 +262,28 @@ impl Document {
             let header_len = (hdu.cards.len() * crate::FITS_CARD_SIZE).div_ceil(crate::FITS_BLOCK_SIZE)
                 * crate::FITS_BLOCK_SIZE;
             let data_len = hdu.data_length.div_ceil(crate::FITS_BLOCK_SIZE) * crate::FITS_BLOCK_SIZE;
-            let header = &self.bytes[hdu.data_offset - header_len..hdu.data_offset];
-            let data = &self.bytes[hdu.data_offset..hdu.data_offset + data_len];
-            let v = fits::checksum::verify(header, data, checksum, datasum.as_deref());
+            let (header_start, data_end) = (hdu.data_offset - header_len, hdu.data_offset + data_len);
+            let v = match &self.storage {
+                Storage::Memory(bytes) => fits::checksum::verify(
+                    &bytes[header_start..hdu.data_offset],
+                    &bytes[hdu.data_offset..data_end],
+                    checksum,
+                    datasum.as_deref(),
+                ),
+                Storage::Lazy { source, .. } => {
+                    let mut dsum = 0u32;
+                    let mut at = hdu.data_offset;
+                    while at < data_end {
+                        let end = (at + CHECKSUM_CHUNK).min(data_end);
+                        source.prepare(&[(at as u64, end as u64)])?;
+                        dsum = fits::checksum::sum32(&read_range(&**source, at as u64, end as u64)?, dsum);
+                        at = end;
+                    }
+                    source.prepare(&[(header_start as u64, hdu.data_offset as u64)])?;
+                    let header = read_range(&**source, header_start as u64, hdu.data_offset as u64)?;
+                    fits::checksum::verify_with(&header, dsum, checksum, datasum.as_deref())
+                }
+            };
             let at = Some(hdu.index);
             if v.checksum == Some(false) {
                 out.push(Warning::new(
@@ -186,7 +300,7 @@ impl Document {
                 ));
             }
         }
-        out
+        Ok(out)
     }
 
     /// Parse-time warnings.
@@ -202,13 +316,43 @@ impl Document {
                     index,
                     count: hdus.len(),
                 })?;
+                let strict = self.options.strict();
                 if let Some(info) = &hdu.tiled {
-                    return fits::tiled::decode(&self.bytes, hdu, info, self.options.strict(), options);
+                    return match &self.storage {
+                        Storage::Memory(bytes) => fits::tiled::decode(bytes, hdu, info, strict, options),
+                        // The compressed data unit only (heap included).
+                        Storage::Lazy { .. } => {
+                            let data = self.data_unit(hdu)?;
+                            fits::tiled::decode(&data, &local(hdu), info, strict, options)
+                        }
+                    };
                 }
                 if !hdu.is_image {
                     return Err(Error::NotAnImage { hdu: index });
                 }
-                fits::decode_image_hdu(&self.bytes, hdu, self.options.strict(), options)
+                match &self.storage {
+                    Storage::Memory(bytes) => fits::decode_image_hdu(bytes, hdu, strict, options),
+                    // Only the bytes of the selected rows.
+                    Storage::Lazy { source, .. } => fits::decode_image_with(hdu, strict, options, |sel, size, payload| {
+                        let spans = sel.spans(size, payload);
+                        let base = hdu.data_offset as u64;
+                        let ranges: Vec<(u64, u64)> =
+                            spans.iter().map(|&(s, e)| (base + s as u64, base + e as u64)).collect();
+                        source.prepare(&ranges)?;
+                        let mut buf = vec![0u8; spans.iter().map(|(s, e)| e - s).sum()];
+                        let mut at = 0;
+                        for &(s, e) in &ranges {
+                            let n = (e - s) as usize;
+                            source.read_at(s, &mut buf[at..at + n])?;
+                            at += n;
+                        }
+                        Ok(Cow::Owned(if sel.is_full() {
+                            buf
+                        } else {
+                            sel.gather_spans(size, &spans, &buf)
+                        }))
+                    }),
+                }
             }
             #[cfg(feature = "xisf")]
             Parsed::Xisf(parsed) => {
@@ -218,7 +362,10 @@ impl Document {
                         count: self.hdus.len(),
                     });
                 }
-                xisf::decode_image(&self.bytes, parsed, index, options)
+                let Storage::Memory(bytes) = &self.storage else {
+                    unreachable!("XISF documents are held in memory");
+                };
+                xisf::decode_image(bytes, parsed, index, options)
             }
         }
     }
@@ -264,7 +411,22 @@ impl Document {
                     index,
                     count: hdus.len(),
                 })?;
-                crate::table::Table::open(&self.bytes, hdu)
+                match &self.storage {
+                    Storage::Memory(bytes) => crate::table::Table::open(bytes, hdu),
+                    Storage::Lazy { tables, .. } => {
+                        // Not a table: answer without reading anything.
+                        if crate::table::Table::kind_of(hdu).is_none() {
+                            return Err(Error::NotATable { hdu: index });
+                        }
+                        let cell = &tables[index];
+                        if cell.get().is_none() {
+                            let data = self.data_unit(hdu)?.into_owned();
+                            let _ = cell.set(data);
+                        }
+                        let data = cell.get().expect("set above");
+                        crate::table::Table::open(data, &local(hdu))
+                    }
+                }
             }
             #[cfg(feature = "xisf")]
             Parsed::Xisf(_) => Err(Error::NotATable { hdu: index }),
@@ -306,7 +468,7 @@ impl std::fmt::Debug for Document {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Document")
             .field("format", &self.format)
-            .field("bytes", &self.bytes.len())
+            .field("lazy", &self.is_lazy())
             .field("hdus", &self.hdus.len())
             .finish()
     }

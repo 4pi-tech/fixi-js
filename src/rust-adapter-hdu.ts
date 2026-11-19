@@ -384,11 +384,21 @@ namespace FixiRustAdapterHdu {
     options: FixiReadColumnOptions
   ): Promise<FixiColumn> {
     const cache = await FixiRustAdapterSource.getCacheEntry(source, strict);
+    return columnFrom(FixiRustAdapterSource.getDocument(cache, strict), hduIndex, column, options);
+  }
+
+  /** One column of a table HDU of an open document. */
+  export function columnFrom(
+    document: FixiWasmRuntime.WasmDocument,
+    hduIndex: number,
+    column: string | number,
+    options: FixiReadColumnOptions
+  ): FixiColumn {
     const opts: any = { column };
     if (options && options.start !== undefined) opts.start = options.start;
     if (options && options.end !== undefined) opts.end = options.end;
     if (options && options.scaling !== undefined) opts.scaling = !!options.scaling;
-    const { meta, bytes } = FixiRustAdapterSource.getDocument(cache, strict).readColumn(Number(hduIndex), opts);
+    const { meta, bytes } = document.readColumn(Number(hduIndex), opts);
     const Ctor = COLUMN_ARRAYS[meta.dtype];
     const data = Ctor ? new Ctor(bytes.buffer, bytes.byteOffset, bytes.byteLength / Ctor.BYTES_PER_ELEMENT) : meta.values;
     return { column: meta.column, dtype: meta.dtype, data, start: meta.start, end: meta.end };
@@ -405,17 +415,28 @@ namespace FixiRustAdapterHdu {
     options: FixiReadImageOptions
   ): Promise<FixiTypedImage> {
     const cache = await FixiRustAdapterSource.getCacheEntry(source, strict);
+    return typedImageFrom(FixiRustAdapterSource.getDocument(cache, strict), cache.summary, hduIndex, options);
+  }
+
+  /**
+   * An image of an open document (`summary` picks the first image HDU when
+   * `hduIndex` is null / undefined).
+   */
+  export function typedImageFrom(
+    document: FixiWasmRuntime.WasmDocument,
+    summary: FixiFitsSummary,
+    hduIndex: number | null | undefined,
+    options: FixiReadImageOptions
+  ): FixiTypedImage {
     let index = hduIndex;
     if (index === null || index === undefined) {
-      const first = (cache.summary.hdus || []).find(
-        (hdu) => hdu.kind === "image" || hdu.kind === "compressed-image"
-      );
+      const first = (summary.hdus || []).find((hdu) => hdu.kind === "image" || hdu.kind === "compressed-image");
       if (!first) {
         throw new Error("the file holds no image HDU");
       }
       index = first.index;
     }
-    const read = FixiRustAdapterSource.getDocument(cache, strict).readImage(Number(index), options);
+    const read = document.readImage(Number(index), options);
     let meta: any;
     try {
       meta = JSON.parse(read.metaJson);

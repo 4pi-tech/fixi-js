@@ -1,6 +1,6 @@
 {
   "name": "@onekiloparsec/fixi-js",
-  "version": "0.17.1",
+  "version": "0.18.0",
   "private": false,
   "license": "UNLICENSED",
   "description": "FITS/XISF adapter layer extracted from JS9",
@@ -22,7 +22,7 @@
     "build:wasm:scalar": "cargo build --manifest-path rust/Cargo.toml -p fixi-wasm --target wasm32-unknown-unknown --release --target-dir rust/target/scalar && mkdir -p dist && cp rust/target/scalar/wasm32-unknown-unknown/release/fixi_core.wasm dist/fixi_core.wasm",
     "build:ts": "tsc -p tsconfig.build.json",
     "build": "npm run build:wasm && npm run build:ts",
-    "test": "npm run build && cargo test --manifest-path rust/Cargo.toml && node test/fixi.test.js && node test/fixtures.test.js && node test/xisf.test.js && node test/photometry.test.js && node test/blank.test.js && node test/snapshot.test.js && node test/handles.test.js && node test/compressed.test.js && node test/precision.test.js && node test/partial.test.js && node test/table-golden.test.js && node test/tables.test.js && node test/header.test.js && node test/write.test.js && node test/adapter-errors.test.js",
+    "test": "npm run build && cargo test --manifest-path rust/Cargo.toml && node test/fixi.test.js && node test/fixtures.test.js && node test/xisf.test.js && node test/photometry.test.js && node test/blank.test.js && node test/snapshot.test.js && node test/handles.test.js && node test/compressed.test.js && node test/precision.test.js && node test/partial.test.js && node test/table-golden.test.js && node test/tables.test.js && node test/header.test.js && node test/write.test.js && node test/adapter-errors.test.js && node test/lazy.test.js",
     "test:crosscheck": "cargo test --manifest-path rust/Cargo.toml -p fixi-crosscheck",
     "bench": "node test/bench/decode.bench.js"
   },

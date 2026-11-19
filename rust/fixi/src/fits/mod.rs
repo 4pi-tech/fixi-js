@@ -107,42 +107,61 @@ fn overflow(hdu: usize, what: &str) -> Error {
 }
 
 pub(crate) fn parse_hdus(bytes: &[u8], strict: bool) -> Result<(Vec<ParsedHdu>, Vec<Warning>), Error> {
+    parse_hdus_with(bytes.len(), strict, |offset, len| Ok(std::borrow::Cow::Borrowed(&bytes[offset..offset + len])))
+}
+
+/// Header blocks read at a time when scanning a source.
+pub(crate) const SCAN_BLOCKS: usize = 1;
+
+/// Parses the HDU structure of a file of `total` bytes, reading only header
+/// blocks through `read(offset, len)`; data units are skipped by offset
+/// arithmetic (spec 7, part 2).
+pub(crate) fn parse_hdus_with<'a>(
+    total: usize,
+    strict: bool,
+    mut read: impl FnMut(usize, usize) -> Result<std::borrow::Cow<'a, [u8]>, Error>,
+) -> Result<(Vec<ParsedHdu>, Vec<Warning>), Error> {
     let mut hdus: Vec<ParsedHdu> = Vec::new();
     let mut all_warnings: Vec<Warning> = Vec::new();
     let mut offset = 0usize;
     let mut index = 0usize;
 
-    while offset < bytes.len() {
+    while offset < total {
         let header_start = offset;
         let mut cards: Vec<String> = Vec::new();
+        let mut head: Vec<u8> = Vec::new();
 
-        loop {
-            if offset + FITS_CARD_SIZE > bytes.len() {
+        'blocks: loop {
+            if offset + FITS_CARD_SIZE > total {
                 return Err(Error::Truncated {
                     hdu: index,
                     needed: offset + FITS_CARD_SIZE - header_start,
-                    available: bytes.len() - header_start,
+                    available: total - header_start,
                 });
             }
-
-            let card_bytes = &bytes[offset..offset + FITS_CARD_SIZE];
-            offset += FITS_CARD_SIZE;
-            cards.push(String::from_utf8_lossy(card_bytes).into_owned());
-            if card_bytes.starts_with(b"END     ") {
-                break;
+            // A header block, or the whole cards left in the file.
+            let n = (FITS_BLOCK_SIZE * SCAN_BLOCKS).min(total - offset) / FITS_CARD_SIZE * FITS_CARD_SIZE;
+            let block = read(offset, n)?;
+            for card_bytes in block.as_chunks::<FITS_CARD_SIZE>().0 {
+                offset += FITS_CARD_SIZE;
+                head.extend_from_slice(card_bytes);
+                cards.push(String::from_utf8_lossy(card_bytes).into_owned());
+                if card_bytes.starts_with(b"END     ") {
+                    break 'blocks;
+                }
             }
         }
-        let lines: Vec<&[u8]> = bytes[header_start..offset].chunks(FITS_CARD_SIZE).collect();
+        let lines: Vec<&[u8]> = head.chunks(FITS_CARD_SIZE).collect();
         let (records, header, warnings) = parse_header(&lines, index, strict)?;
         all_warnings.extend(warnings);
         let header_len = offset - header_start;
         let header_pad = padding_len(header_len);
 
-        if offset + header_pad > bytes.len() {
+        if offset + header_pad > total {
             return Err(Error::Truncated {
                 hdu: index,
                 needed: header_len + header_pad,
-                available: bytes.len() - header_start,
+                available: total - header_start,
             });
         }
         offset += header_pad;
@@ -192,7 +211,7 @@ pub(crate) fn parse_hdus(bytes: &[u8], strict: bool) -> Result<(Vec<ParsedHdu>, 
             .ok_or_else(|| overflow(index, "data length (GCOUNT)"))?;
 
         let data_offset = offset;
-        let available = bytes.len() - data_offset;
+        let available = total - data_offset;
         if data_length > available {
             return Err(Error::Truncated {
                 hdu: index,
@@ -207,7 +226,7 @@ pub(crate) fn parse_hdus(bytes: &[u8], strict: bool) -> Result<(Vec<ParsedHdu>, 
             .and_then(|v| v.checked_add(data_pad))
             .ok_or_else(|| overflow(index, "offset"))?;
 
-        if next_offset > bytes.len() {
+        if next_offset > total {
             return Err(Error::Truncated {
                 hdu: index,
                 needed: data_length + data_pad,
@@ -262,6 +281,25 @@ pub(crate) fn decode_image_hdu(
     strict: bool,
     options: &ReadOptions,
 ) -> Result<Image, Error> {
+    decode_image_with(hdu, strict, options, |selection, size, payload_len| {
+        let whole = &bytes[hdu.data_offset..hdu.data_offset + payload_len];
+        Ok(if selection.is_full() {
+            std::borrow::Cow::Borrowed(whole)
+        } else {
+            std::borrow::Cow::Owned(selection.gather(whole, size))
+        })
+    })
+}
+
+/// Decodes an uncompressed image whose selected samples' bytes `fetch`
+/// provides: `fetch(selection, sample_size, payload_len)` returns them in
+/// output order (the whole payload for a full read).
+pub(crate) fn decode_image_with<'b>(
+    hdu: &ParsedHdu,
+    strict: bool,
+    options: &ReadOptions,
+    fetch: impl FnOnce(&Selection, usize, usize) -> Result<std::borrow::Cow<'b, [u8]>, Error>,
+) -> Result<Image, Error> {
     let bitpix = hdu.bitpix.ok_or_else(|| Error::MissingKeyword {
         hdu: hdu.index,
         key: "BITPIX".to_string(),
@@ -307,14 +345,8 @@ pub(crate) fn decode_image_hdu(
         });
     }
 
-    let whole = &bytes[hdu.data_offset..hdu.data_offset + payload_len];
-    let gathered;
-    let raw: &[u8] = if selection.is_full() {
-        whole
-    } else {
-        gathered = selection.gather(whole, bytes_per_pixel);
-        &gathered
-    };
+    let fetched = fetch(&selection, bytes_per_pixel, payload_len)?;
+    let raw: &[u8] = &fetched;
 
     let bzero = get_f64(&hdu.header, "BZERO").unwrap_or(0.0);
     let bscale = get_f64(&hdu.header, "BSCALE").unwrap_or(1.0);

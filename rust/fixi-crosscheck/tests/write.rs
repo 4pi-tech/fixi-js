@@ -126,7 +126,7 @@ fn written_files_read_identically_in_cfitsio() {
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
         let doc = Document::from_bytes(bytes.clone(), &ParseOptions::new(Compliance::Strict)).unwrap();
-        assert!(doc.verify_checksums().is_empty(), "{name}");
+        assert!(doc.verify_checksums().unwrap().is_empty(), "{name}");
         let mut file = FitsFile::open(&path).unwrap();
         // SAFETY: test-only FFI into cfitsio; buffers sized for what is read.
         let raw = unsafe { file.as_raw() };

@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.18.0
+
+Lazy sources (spec 7, part 2): a file can be opened without being loaded
+whole, from a browser `Blob` / `File`, a Node file handle or any
+random-access reader.
+
+- `ByteSource` (`len`, `read_at`, and a `prepare(ranges)` hint), for
+  in-memory bytes, native files (`FileSource`) and `Prefetched` (below).
+  `Document::open(source)` reads the headers block by block and skips the
+  data units by offset arithmetic. Then each read fetches only what it
+  needs: the selected rows of an uncompressed image (a 64 x 64 box of the
+  2.1 MB M57 crop reads its 64 rows, 6 % of the file), the data unit of a
+  tile-compressed image (not the rest of the file), the data unit of a
+  table (kept once read). Headers need no read at all.
+- Not lazy: XISF (the header is an XML document; the file is read whole)
+  and gzip / bzip2-compressed files (no random access: inflate first).
+- WASM: asynchronous pre-fetch, as the spec suggests, since the main thread
+  has no synchronous `Blob` reads. Rust never calls into JavaScript: a call
+  that needs bytes not supplied yet fails with the code `"source"`, having
+  recorded every range the call needs (`prepare` announces them all), and
+  JavaScript fetches them, supplies them and calls again. Opening takes
+  about one round per HDU header (64 KB fetched at a time); a read takes
+  one or two. `fixi_source_new` / `_supply` / `_missing` / `_clear` /
+  `_free`, `fixi_doc_open_source`; every document export works on a lazy
+  document.
+- TypeScript: `Fixi.open(source)` returns a document with `hdus`,
+  `readImage`, `getHeader`, `readTable`, `readColumn`, `close`, giving
+  exactly what the whole-file functions give. The JS9 path is unchanged.
+- API changes: `Document::bytes()` returns `Option<&[u8]>` (`None` for a
+  lazy document); `Document::verify_checksums()` returns a `Result` (a
+  lazy document reads the file for it, in 4 MB chunks); `Error::Source`.
+- Tests: every fixture read through a file source and through the
+  pre-fetch protocol equals the in-memory read (images in every output
+  type, regions, strides, thumbnails, headers, tables, checksums); bytes
+  read are counted (opening, a region, a compressed HDU, a table read
+  once); the protocol needs at most one round per HDU to open and two per
+  read; source errors and truncated files are reported as before.
+
 ## 0.17.1
 
 - Fix: a JS9 adapter error in `handleFITSFile` / `getFITSImage` (a bad

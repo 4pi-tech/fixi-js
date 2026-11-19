@@ -191,6 +191,50 @@ impl Selection {
         out
     }
 
+    /// Byte ranges of the data unit (`start..end`) that hold the selected
+    /// samples: one per selected row (first to last selected sample),
+    /// adjacent rows merged; the whole payload for a full selection.
+    pub(crate) fn spans(&self, size: usize, payload_len: usize) -> Vec<(usize, usize)> {
+        if self.is_full() {
+            return vec![(0, payload_len)];
+        }
+        let (count, step) = (self.count[0], self.step[0]);
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for base in self.rows() {
+            let (s, e) = (base * size, (base + (count - 1) * step + 1) * size);
+            match spans.last_mut() {
+                Some(last) if last.1 == s => last.1 = e,
+                _ => spans.push((s, e)),
+            }
+        }
+        spans
+    }
+
+    /// The selected samples from `buf`, the bytes of `spans` (from
+    /// [`Selection::spans`]) concatenated.
+    pub(crate) fn gather_spans(&self, size: usize, spans: &[(usize, usize)], buf: &[u8]) -> Vec<u8> {
+        let (count, step) = (self.count[0], self.step[0]);
+        if step == 1 {
+            // The spans hold exactly the selected samples, in order.
+            return buf.to_vec();
+        }
+        let mut out = Vec::with_capacity(self.len() * size);
+        let (mut span, mut span_pos) = (0usize, 0usize);
+        for base in self.rows() {
+            let row = base * size;
+            while row >= spans[span].1 {
+                span_pos += spans[span].1 - spans[span].0;
+                span += 1;
+            }
+            let at = span_pos + row - spans[span].0;
+            for k in 0..count {
+                let i = at + k * step * size;
+                out.extend_from_slice(&buf[i..i + size]);
+            }
+        }
+        out
+    }
+
     /// Output axis lengths, padded with 1 to at least two axes.
     pub(crate) fn out_shape(&self) -> Vec<usize> {
         let mut shape = self.count.clone();
