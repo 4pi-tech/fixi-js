@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.17.1
+
+- Fix: a JS9 adapter error in `handleFITSFile` / `getFITSImage` (a bad
+  filter, an unreadable file, a handler that throws) was passed to
+  `options.error` and then thrown again inside the promise's `catch`,
+  leaving an unhandled rejection that ends a Node >= 15 process (and logs
+  an "Uncaught (in promise)" error in browsers). Asynchronous errors now go
+  to `options.error` only, or to `console.error` when there is no such
+  callback (also when the callback itself throws). `getFITSImage` without
+  a resolvable source still throws synchronously, and now stops there.
+  Present since fixi 0.1.
+- Tests: `test/adapter-errors.test.js` fails on any unhandled rejection;
+  the test files no longer silence them.
+
 ## 0.17.0
 
 Writing FITS (spec 8).

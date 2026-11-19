@@ -5,8 +5,6 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const read = (rel) => new Uint8Array(fs.readFileSync(path.join(__dirname, "data", rel)));
-process.on("unhandledRejection", () => {});
-
 function sameBits(a, b, what) {
   assert.equal(a.constructor, b.constructor, `${what}: type`);
   assert.equal(a.length, b.length, `${what}: length`);

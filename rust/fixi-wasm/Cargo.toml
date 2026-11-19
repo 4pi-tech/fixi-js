@@ -1,6 +1,6 @@
 [package]
 name = "fixi-wasm"
-version = "0.17.0"
+version = "0.17.1"
 description = "WASM binding of the fixi crate: handle-based C ABI, JSON serialisation."
 edition.workspace = true
 publish.workspace = true

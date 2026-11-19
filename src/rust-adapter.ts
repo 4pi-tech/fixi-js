@@ -71,7 +71,7 @@ namespace FixiRustAdapter {
           invokeHandler(callback, hdu, options);
         })
         .catch((error) => {
-          FixiRustAdapterShared.reportError(adapter, error);
+          FixiRustAdapterShared.reportAsyncError(adapter, error);
         });
     };
 
@@ -91,7 +91,9 @@ namespace FixiRustAdapter {
       }
 
       if (!source) {
+        // Synchronous: thrown to the caller (after options.error).
         FixiRustAdapterShared.reportError(adapter, "unable to resolve FITS source for getFITSImage()");
+        return;
       }
 
       const mergedOptions = Object.assign({}, options || {});
@@ -107,7 +109,7 @@ namespace FixiRustAdapter {
           invokeHandler(callback, nextHdu, mergedOptions);
         })
         .catch((error) => {
-          FixiRustAdapterShared.reportError(adapter, error);
+          FixiRustAdapterShared.reportAsyncError(adapter, error);
         });
     };
 

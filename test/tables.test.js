@@ -6,12 +6,6 @@ const path = require("node:path");
 
 const read = (name) => new Uint8Array(fs.readFileSync(path.join(__dirname, "data", "tables", name)));
 
-// The adapter reports errors to options.error and then also throws inside
-// a promise's catch (behaviour since fixi 0.1, see rust-adapter-shared.ts
-// reportError): each reported error leaves an unhandled rejection, which
-// would end this process. The errors themselves are asserted below.
-process.on("unhandledRejection", () => {});
-
 async function run() {
   const Fixi = require("../dist/fixi.js");
   const distDir = path.join(__dirname, "..", "dist");

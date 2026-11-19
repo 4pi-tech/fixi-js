@@ -6,9 +6,6 @@ const path = require("node:path");
 
 const read = (rel) => new Uint8Array(fs.readFileSync(path.join(__dirname, "data", rel)));
 
-// See test/tables.test.js: reported errors also leave an unhandled rejection.
-process.on("unhandledRejection", () => {});
-
 async function run() {
   const Fixi = require("../dist/fixi.js");
   const distDir = path.join(__dirname, "..", "dist");
