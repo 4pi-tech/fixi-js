@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.12.0
+
+Faster pixel decoding (spec 9). Output unchanged, bit for bit.
+
+- New `pixels` module: one loop per sample type, dispatched once, writing
+  into a pre-sized output with min / max / NaN count in the same pass.
+  Integer data with an integral `BZERO` and `BSCALE = 1` is decoded in
+  integers (exact). Used by FITS images and by XISF samples.
+- 4096 x 4096 in Node (WASM): BITPIX 16 with BZERO 32768 28.2 -> 10.5 ms,
+  BITPIX 32 34.0 -> 13.0 ms, BITPIX -32 26.8 -> 14.2 ms; natively every
+  case is 1.8-9x faster. Full table in `test/bench/RESULTS.md`.
+- **The WASM core is now built with WebAssembly SIMD** (`npm run
+  build:wasm`): BITPIX 16 decodes in 3.0 ms (9.4x), BITPIX 32 in 10.0 ms.
+  It needs Chrome 91+, Firefox 89+, Safari 16.4+ (iOS 16.4+) or Node
+  16.4+; older runtimes get an explicit error. `npm run build:wasm:scalar`
+  builds the same source without SIMD.
+- Benchmarks: `npm run bench` (WASM, `test/bench/decode.bench.js`) and
+  `cargo bench -p fixi` (native, criterion).
+- Property test: random buffers for every BITPIX with random BZERO / BSCALE
+  / BLANK decode exactly as the previous per-pixel decoder (kept in the
+  tests as the reference).
+
 ## 0.11.0
 
 Tile-compressed FITS images, phase B (spec 1): every codec of the

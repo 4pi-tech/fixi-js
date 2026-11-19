@@ -19,6 +19,7 @@ mod fits;
 mod hdu;
 mod header;
 mod image;
+mod pixels;
 #[cfg(feature = "xisf")]
 mod xisf;
 

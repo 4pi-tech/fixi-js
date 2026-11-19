@@ -146,6 +146,20 @@ Global/browser object and CommonJS export: `Fixi`
 npm run build
 ```
 
+`dist/fixi_core.wasm` is built with WebAssembly SIMD, which needs Chrome
+91+, Firefox 89+, Safari 16.4+ (iOS 16.4+) or Node 16.4+. For older
+runtimes, `npm run build:wasm:scalar` builds the same code without SIMD
+(integer images then decode about 3x slower).
+
+## Benchmark
+
+```sh
+npm run bench
+```
+
+Decodes synthetic 4096 x 4096 images in WASM; `cargo bench -p fixi` does the
+same natively. Results in `test/bench/RESULTS.md`.
+
 ## Test
 
 ```sh

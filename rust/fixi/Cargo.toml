@@ -1,6 +1,6 @@
 [package]
 name = "fixi"
-version = "0.11.0"
+version = "0.12.0"
 description = "Pure Rust FITS / XISF reader and image analysis (zscale, star metrics)."
 edition.workspace = true
 publish.workspace = true
@@ -27,3 +27,10 @@ sha1 = { version = "0.10", default-features = false, optional = true }
 sha2 = { version = "0.10", default-features = false, optional = true }
 sha3 = { version = "0.10", default-features = false, optional = true }
 serde = { version = "1", default-features = false, features = ["std", "derive"], optional = true }
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false }
+
+[[bench]]
+name = "decode"
+harness = false

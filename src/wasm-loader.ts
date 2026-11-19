@@ -185,7 +185,21 @@ namespace FixiWasmRuntime {
     const baseURL = resolveBaseURL(options);
     const wasmURL = options && options.wasmURL ? options.wasmURL : joinPath(baseURL, "fixi_core.wasm");
 
-    const instantiated = hasDOM() ? await loadWasmInBrowser(wasmURL) : await loadWasmInNode(wasmURL);
+    let instantiated: WebAssembly.WebAssemblyInstantiatedSource;
+    try {
+      instantiated = hasDOM() ? await loadWasmInBrowser(wasmURL) : await loadWasmInNode(wasmURL);
+    } catch (error) {
+      // The default build uses WebAssembly SIMD (Chrome 91+, Firefox 89+,
+      // Safari 16.4+, Node 16.4+). Older runtimes reject the module.
+      if (error instanceof WebAssembly.CompileError) {
+        throw new Error(
+          `${wasmURL} could not be compiled (${error.message}). If the file is intact, this runtime ` +
+            "may lack WebAssembly SIMD, which fixi_core.wasm uses (Chrome 91+, Firefox 89+, " +
+            "Safari 16.4+, Node 16.4+); `npm run build:wasm:scalar` builds a version without it."
+        );
+      }
+      throw error;
+    }
     const exports = instantiated.instance.exports as unknown as WasmExports;
 
     if (!exports || typeof exports.fixi_doc_open !== "function") {

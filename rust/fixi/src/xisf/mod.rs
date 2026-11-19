@@ -8,7 +8,8 @@ use crate::document::Format;
 use crate::error::Error;
 use crate::hdu::{Hdu, HduKind};
 use crate::header::{Header, Value as HeaderValue};
-use crate::image::{Image, PixelStats};
+use crate::image::Image;
+use crate::pixels::{self, Pixels, Scaling};
 use crate::VALID_BITPIX;
 
 pub(crate) const XISF_SIGNATURE: &[u8; 8] = b"XISF0100";
@@ -756,21 +757,22 @@ pub(crate) fn decode_image(
     let storage = image.pixel_storage.to_ascii_lowercase();
     let interleaved = matches!(storage.as_str(), "normal" | "interleaved" | "pixel");
 
-    let mut image_data: Vec<f32> = Vec::with_capacity(plane_pixels);
-    let mut stats = PixelStats::new();
-
-    for i in 0..plane_pixels {
-        let byte_offset = if interleaved {
-            (i * channels + channel_index) * bps
-        } else {
-            // planar / Planar (default): each channel is a contiguous block
-            (channel_index * plane_pixels + i) * bps
-        };
-        let chunk = &pixel_bytes[byte_offset..byte_offset + bps];
-        let value = decode_xisf_scalar(&info, chunk, little_endian).map_err(Error::Xisf)?;
-        image_data.push(stats.record(value));
+    // Samples of this channel: a contiguous plane (Planar, the default), or
+    // every `channels`-th sample (Normal, pixel-interleaved).
+    let pixels = if interleaved {
+        let samples = pixel_bytes[..total_pixels * bps]
+            .chunks_exact(bps)
+            .skip(channel_index)
+            .step_by(channels);
+        decode_samples(samples, &info, little_endian, plane_pixels)
+    } else {
+        let start = channel_index * plane_pixels * bps;
+        let samples = pixel_bytes[start..start + plane_pixels * bps].chunks_exact(bps);
+        decode_samples(samples, &info, little_endian, plane_pixels)
     }
-    let (min, max) = stats.bounds(plane_pixels);
+    .map_err(Error::Xisf)?;
+    let (min, max) = (pixels.min, pixels.max);
+    let image_data = pixels.data;
 
     let extname = channel_label(&image.color_space, channels, channel_index);
 
@@ -822,7 +824,7 @@ pub(crate) fn decode_image(
         min,
         max,
         blank_count: 0,
-        nan_count: stats.nan_count,
+        nan_count: pixels.nan_count,
         header: Header::new(header, cards),
         properties: merged_properties(parsed, image),
         warnings: Vec::new(),
@@ -835,50 +837,40 @@ fn xisf_error(message: String) -> Error {
     Error::Xisf(message.trim_start_matches("XISF ").to_string())
 }
 
-fn decode_xisf_scalar(info: &SampleFormatInfo, chunk: &[u8], little_endian: bool) -> Result<f64, String> {
-    if chunk.len() != info.bytes_per_sample {
-        return Err(format!(
-            "internal: pixel chunk size mismatch (expected {}, got {})",
-            info.bytes_per_sample,
-            chunk.len()
-        ));
+/// Decodes XISF samples (no scaling) with one loop per sample format,
+/// dispatched once (spec 9).
+fn decode_samples<'a>(
+    samples: impl Iterator<Item = &'a [u8]>,
+    info: &SampleFormatInfo,
+    le: bool,
+    n: usize,
+) -> Result<Pixels, String> {
+    // Integers of at most 32 bits, no scaling: exact, no BLANK.
+    let id = Scaling::Offset(0);
+    let a2 = |c: &[u8]| [c[0], c[1]];
+    let a4 = |c: &[u8]| [c[0], c[1], c[2], c[3]];
+    let a8 = |c: &[u8]| [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
+    match (info.bytes_per_sample, info.is_float, info.is_signed, le) {
+        (1, false, false, _) => Ok(pixels::integers(samples.map(|c| c[0] as i64), n, None, id)),
+        (1, false, true, _) => Ok(pixels::integers(samples.map(|c| c[0] as i8 as i64), n, None, id)),
+        (2, false, false, true) => Ok(pixels::integers(samples.map(|c| u16::from_le_bytes(a2(c)) as i64), n, None, id)),
+        (2, false, false, false) => Ok(pixels::integers(samples.map(|c| u16::from_be_bytes(a2(c)) as i64), n, None, id)),
+        (2, false, true, true) => Ok(pixels::integers(samples.map(|c| i16::from_le_bytes(a2(c)) as i64), n, None, id)),
+        (2, false, true, false) => Ok(pixels::integers(samples.map(|c| i16::from_be_bytes(a2(c)) as i64), n, None, id)),
+        (4, false, false, true) => Ok(pixels::integers(samples.map(|c| u32::from_le_bytes(a4(c)) as i64), n, None, id)),
+        (4, false, false, false) => Ok(pixels::integers(samples.map(|c| u32::from_be_bytes(a4(c)) as i64), n, None, id)),
+        (4, false, true, true) => Ok(pixels::integers(samples.map(|c| i32::from_le_bytes(a4(c)) as i64), n, None, id)),
+        (4, false, true, false) => Ok(pixels::integers(samples.map(|c| i32::from_be_bytes(a4(c)) as i64), n, None, id)),
+        (4, true, _, true) => Ok(pixels::f32s(samples.map(|c| f32::from_le_bytes(a4(c))), n, false)),
+        (4, true, _, false) => Ok(pixels::f32s(samples.map(|c| f32::from_be_bytes(a4(c))), n, false)),
+        (8, true, _, true) => Ok(pixels::floats(samples.map(|c| f64::from_le_bytes(a8(c))), n, None)),
+        (8, true, _, false) => Ok(pixels::floats(samples.map(|c| f64::from_be_bytes(a8(c))), n, None)),
+        (size, float, _, _) => Err(format!(
+            "unsupported {} sample size: {}",
+            if float { "float" } else { "integer" },
+            size
+        )),
     }
-    if info.is_float {
-        return Ok(match info.bytes_per_sample {
-            4 => {
-                let arr: [u8; 4] = chunk.try_into().map_err(|_| "invalid f32 chunk")?;
-                let v = if little_endian {
-                    f32::from_le_bytes(arr)
-                } else {
-                    f32::from_be_bytes(arr)
-                };
-                v as f64
-            }
-            8 => {
-                let arr: [u8; 8] = chunk.try_into().map_err(|_| "invalid f64 chunk")?;
-                if little_endian {
-                    f64::from_le_bytes(arr)
-                } else {
-                    f64::from_be_bytes(arr)
-                }
-            }
-            other => return Err(format!("unsupported float sample size: {}", other)),
-        });
-    }
-
-    Ok(match (info.bytes_per_sample, info.is_signed, little_endian) {
-        (1, false, _) => chunk[0] as f64,
-        (1, true, _) => i8::from_le_bytes([chunk[0]]) as f64,
-        (2, false, true) => u16::from_le_bytes(chunk.try_into().unwrap()) as f64,
-        (2, false, false) => u16::from_be_bytes(chunk.try_into().unwrap()) as f64,
-        (2, true, true) => i16::from_le_bytes(chunk.try_into().unwrap()) as f64,
-        (2, true, false) => i16::from_be_bytes(chunk.try_into().unwrap()) as f64,
-        (4, false, true) => u32::from_le_bytes(chunk.try_into().unwrap()) as f64,
-        (4, false, false) => u32::from_be_bytes(chunk.try_into().unwrap()) as f64,
-        (4, true, true) => i32::from_le_bytes(chunk.try_into().unwrap()) as f64,
-        (4, true, false) => i32::from_be_bytes(chunk.try_into().unwrap()) as f64,
-        (other, _, _) => return Err(format!("unsupported integer sample size: {}", other)),
-    })
 }
 
 /// One logical HDU per channel of every image.

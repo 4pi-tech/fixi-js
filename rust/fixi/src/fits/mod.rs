@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use crate::error::{Error, Warning};
 use crate::hdu::{Hdu, HduKind};
 use crate::header::{Header, Value};
-use crate::image::{Image, PixelStats};
+use crate::image::Image;
+use crate::pixels::{self, Scaling};
 use crate::document::Format;
 use crate::{FITS_BLOCK_SIZE, FITS_CARD_SIZE, VALID_BITPIX};
 
@@ -324,18 +325,27 @@ pub(crate) fn decode_image_hdu(bytes: &[u8], hdu: &ParsedHdu, strict: bool) -> R
     let mut warnings: Vec<Warning> = Vec::new();
     let blank = resolve_blank(hdu.index, &hdu.header, bitpix, strict, &mut warnings)?;
 
-    let mut decoder = PixelDecoder::new(pixel_count, bzero, bscale);
-    // One loop per BITPIX: the BLANK test needs the raw stored integer,
-    // before BZERO / BSCALE, and must not go through a float conversion.
-    match bitpix {
-        8 => decoder.integers(raw, blank, |b: [u8; 1]| b[0] as i64),
-        16 => decoder.integers(raw, blank, |b: [u8; 2]| i16::from_be_bytes(b) as i64),
-        32 => decoder.integers(raw, blank, |b: [u8; 4]| i32::from_be_bytes(b) as i64),
-        64 => decoder.integers(raw, blank, i64::from_be_bytes),
-        -32 => decoder.floats(raw, |b: [u8; 4]| f32::from_be_bytes(b) as f64),
-        _ => decoder.floats(raw, f64::from_be_bytes),
-    }
-    let (min, max) = decoder.stats.bounds(pixel_count);
+    // One loop per BITPIX, dispatched here once (spec 9). The BLANK test
+    // needs the raw stored integer, before BZERO / BSCALE.
+    let n = pixel_count;
+    let scaling = Scaling::new(bzero, bscale, matches!(bitpix, 8 | 16 | 32));
+    // `as_chunks` yields fixed-size arrays: no per-pixel bounds checks.
+    let pixels = match bitpix {
+        8 => pixels::integers(raw.iter().map(|&b| b as i64), n, blank, scaling),
+        16 => match (scaling, blank) {
+            (Scaling::Offset(offset), None) if offset.abs() <= pixels::I16_OFFSET_LIMIT => {
+                pixels::i16_offset(raw.as_chunks::<2>().0, offset as i32)
+            }
+            _ => pixels::integers(raw.as_chunks::<2>().0.iter().map(|&c| i16::from_be_bytes(c) as i64), n, blank, scaling),
+        },
+        32 => pixels::integers(raw.as_chunks::<4>().0.iter().map(|&c| i32::from_be_bytes(c) as i64), n, blank, scaling),
+        64 => pixels::integers(raw.as_chunks::<8>().0.iter().map(|&c| i64::from_be_bytes(c)), n, blank, scaling),
+        -32 if bzero == 0.0 && bscale == 1.0 => {
+            pixels::f32s(raw.as_chunks::<4>().0.iter().map(|&c| f32::from_be_bytes(c)), n, true)
+        }
+        -32 => pixels::floats(raw.as_chunks::<4>().0.iter().map(|&c| f32::from_be_bytes(c) as f64), n, Some((bzero, bscale))),
+        _ => pixels::floats(raw.as_chunks::<8>().0.iter().map(|&c| f64::from_be_bytes(c)), n, Some((bzero, bscale))),
+    };
 
     let mut header = Header::new(hdu.header.clone(), hdu.cards.clone());
     header.insert("FIXI_ORIG_BITPIX", Value::Int(bitpix as i64));
@@ -347,11 +357,11 @@ pub(crate) fn decode_image_hdu(bytes: &[u8], hdu: &ParsedHdu, strict: bool) -> R
         format: Format::Fits,
         naxis: naxis as usize,
         shape,
-        data: decoder.image,
-        min,
-        max,
-        blank_count: decoder.blank_count,
-        nan_count: decoder.stats.nan_count,
+        data: pixels.data,
+        min: pixels.min,
+        max: pixels.max,
+        blank_count: pixels.blank_count,
+        nan_count: pixels.nan_count,
         header,
         properties: BTreeMap::new(),
         warnings,
@@ -431,54 +441,6 @@ pub(crate) fn resolve_blank(
     }
 
     Ok(Some(blank))
-}
-
-/// Accumulates decoded pixels and their statistics. NaN pixels, whether
-/// from `BLANK` or already present in float data, are counted and kept out
-/// of the min / max.
-struct PixelDecoder {
-    image: Vec<f32>,
-    stats: PixelStats,
-    blank_count: usize,
-    bzero: f64,
-    bscale: f64,
-}
-
-impl PixelDecoder {
-    fn new(pixel_count: usize, bzero: f64, bscale: f64) -> Self {
-        Self {
-            image: Vec::with_capacity(pixel_count),
-            stats: PixelStats::new(),
-            blank_count: 0,
-            bzero,
-            bscale,
-        }
-    }
-
-    fn integers<const N: usize>(&mut self, raw: &[u8], blank: Option<i64>, read: impl Fn([u8; N]) -> i64) {
-        for chunk in raw.chunks_exact(N) {
-            let mut word = [0u8; N];
-            word.copy_from_slice(chunk);
-            let value = read(word);
-            if blank == Some(value) {
-                self.blank_count += 1;
-                self.stats.nan_count += 1;
-                self.image.push(f32::NAN);
-            } else {
-                let stored = self.stats.record(self.bzero + self.bscale * value as f64);
-                self.image.push(stored);
-            }
-        }
-    }
-
-    fn floats<const N: usize>(&mut self, raw: &[u8], read: impl Fn([u8; N]) -> f64) {
-        for chunk in raw.chunks_exact(N) {
-            let mut word = [0u8; N];
-            word.copy_from_slice(chunk);
-            let stored = self.stats.record(self.bzero + self.bscale * read(word));
-            self.image.push(stored);
-        }
-    }
 }
 
 fn parse_card_value(raw: &str) -> Option<Value> {
