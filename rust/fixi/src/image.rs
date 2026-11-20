@@ -45,6 +45,10 @@ pub struct ReadOptions {
     /// Use this pattern instead of the file's (`BAYERPAT`, XISF
     /// `ColorFilterArray`), for files whose header is wrong or missing.
     pub cfa_pattern: Option<CfaPattern>,
+    /// For a channel of a multi-channel RGB XISF image (one logical HDU per
+    /// channel), return the whole image instead: `[w, h, 3]`, planes R, G, B
+    /// (an alpha channel is left out). Ignored for anything else.
+    pub combine_rgb: bool,
 }
 
 impl ReadOptions {
@@ -71,6 +75,12 @@ impl ReadOptions {
     /// The same options, debayering raw colour frames with `method`.
     pub fn with_debayer(mut self, method: Debayer) -> Self {
         self.debayer = Some(method);
+        self
+    }
+
+    /// The same options, reading RGB XISF images whole.
+    pub fn with_combine_rgb(mut self) -> Self {
+        self.combine_rgb = true;
         self
     }
 
@@ -286,6 +296,12 @@ pub struct Image {
 }
 
 impl Image {
+    /// Whether this is a colour image: three planes, R, G, B (a debayered
+    /// frame, or a combined RGB XISF image).
+    pub fn is_rgb(&self) -> bool {
+        self.naxis == 3 && self.shape.get(2) == Some(&3) && self.header.get_str("FIXI_COLORSPACE") == Some("RGB")
+    }
+
     /// The pixels as `f32`, if that is what was asked for.
     pub fn as_f32(&self) -> Option<&[f32]> {
         self.data.as_f32()

@@ -19,6 +19,8 @@ namespace FixiRuntime {
       // Raw colour frames (spec 10): "bilinear" (default), "superpixel" or
       // "none", and an optional pattern override; each load can override both.
       adapter.options.debayer = cfg.globalOpts && cfg.globalOpts.debayer ? cfg.globalOpts.debayer : 'bilinear';
+      // RGB XISF images: one colour image (default) or one HDU per channel.
+      adapter.options.combineRgb = !(cfg.globalOpts && cfg.globalOpts.combineRgb === false);
       if (cfg.globalOpts && cfg.globalOpts.cfaPattern) {
         adapter.options.cfaPattern = cfg.globalOpts.cfaPattern;
       }

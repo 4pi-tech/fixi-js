@@ -383,6 +383,11 @@ fn read_options(raw: &[u8]) -> Result<ImageRequest, String> {
         Some(Json::String(s)) => options = options.with_cfa_pattern(s.parse::<CfaPattern>().map_err(|e| e.to_string())?),
         Some(other) => return Err(format!("cfaPattern must be a string, got {}", other)),
     }
+    match map.get("combineRgb") {
+        None | Some(Json::Null) | Some(Json::Bool(false)) => {}
+        Some(Json::Bool(true)) => options = options.with_combine_rgb(),
+        Some(other) => return Err(format!("combineRgb must be a boolean, got {}", other)),
+    }
     if thumbnail.is_some() && (options.region.is_some() || options.stride.is_some()) {
         return Err("thumbnail cannot be combined with region or stride".to_string());
     }
@@ -850,7 +855,7 @@ fn image_json(image: &Image) -> Json {
             }),
         );
     }
-    if image.header.get_str("FIXI_DEBAYER").is_some() {
+    if image.is_rgb() {
         out.insert("color".into(), json!("rgb"));
     }
     if image.format == Format::Xisf {

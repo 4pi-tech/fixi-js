@@ -405,3 +405,17 @@ fn debayer_options_and_cfa_metadata() {
     }
     fixi_doc_close(doc);
 }
+
+#[test]
+fn combine_rgb_option() {
+    let (doc, _) = open(&small_fits(&[], &[1, 2, 3, 4]), true);
+    // Not an RGB XISF image: read as usual, no colour.
+    let img = read_with(doc, r#"{"combineRgb":true}"#).unwrap();
+    let meta = take_buf(fixi_img_meta(img));
+    assert!(meta.get("color").is_none());
+    assert_eq!(meta["axes"], json!([4, 1]));
+    fixi_img_free(img);
+    assert!(read_with(doc, r#"{"combineRgb":false}"#).is_ok());
+    assert_eq!(read_with(doc, r#"{"combineRgb":"yes"}"#).unwrap_err()["code"], "invalid_argument");
+    fixi_doc_close(doc);
+}

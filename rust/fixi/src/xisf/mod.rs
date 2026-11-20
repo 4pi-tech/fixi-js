@@ -79,6 +79,15 @@ impl ParsedXisf {
         self.images.iter().map(|img| img.channels()).sum()
     }
 
+    /// For a channel of an RGB (or RGBA) image, the logical index of its
+    /// first channel.
+    pub(crate) fn rgb_first_channel(&self, logical: usize) -> Option<usize> {
+        let (image, channel) = self.resolve_logical_index(logical)?;
+        let img = &self.images[image];
+        let rgb = matches!(img.color_space.to_ascii_uppercase().as_str(), "RGB" | "RGBA");
+        (rgb && img.channels() >= 3).then(|| logical - channel)
+    }
+
     /// Map a flat logical HDU index (one entry per channel) back to the
     /// (image_index, channel_index) pair inside this document.
     pub(crate) fn resolve_logical_index(&self, logical: usize) -> Option<(usize, usize)> {

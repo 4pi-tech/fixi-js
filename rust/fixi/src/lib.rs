@@ -69,3 +69,5 @@ mod write_tests;
 mod source_tests;
 #[cfg(test)]
 mod cfa_tests;
+#[cfg(test)]
+mod color_tests;

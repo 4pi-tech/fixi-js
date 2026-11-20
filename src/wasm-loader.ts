@@ -570,6 +570,9 @@ namespace FixiWasmRuntime {
     if (options.cfaPattern) {
       out.cfaPattern = String(options.cfaPattern);
     }
+    if (options.combineRgb) {
+      out.combineRgb = true;
+    }
     return Object.keys(out).length ? JSON.stringify(out) : "";
   }
 

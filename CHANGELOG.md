@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.20.0
+
+RGB XISF images as one colour image. An XISF image with `colorSpace="RGB"`
+(or `RGBA`) is still listed as one logical HDU per channel; with
+`ReadOptions::combine_rgb` / `{ combineRgb: true }`, reading any of its
+channels returns the whole image: `shape [w, h, 3]`, R, G, B planes in turn
+(alpha left out), `color: "rgb"`, header `NAXIS3 = 3`, `CTYPE3 = 'RGB'`,
+`FIXI_COLORSPACE = 'RGB'` (`FIXI_CHANNEL` and `EXTNAME` removed). Planar and
+interleaved storage, every sample format, regions, strides and every output
+type (native included) work as for one channel. Other images ignore the
+option.
+
+- `Image::is_rgb()`; the `color: "rgb"` metadata now covers both kinds of
+  colour image (debayered frames and combined RGB XISF).
+- JS9 adapter: on by default (`globalOpts.combineRgb`, or per load);
+  `combineRgb: false` keeps one HDU per channel.
+- Tests: planar, interleaved, native output, RGBA, regions, non-RGB colour
+  spaces, the ABI option, and `test/rgb-xisf.test.js` through
+  `Fixi.readImage` and the JS9 adapter.
+
 ## 0.19.0
 
 Raw colour frames (spec 10): the colour filter array of a one-shot-colour

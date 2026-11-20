@@ -168,6 +168,11 @@ interface FixiReadImageOptions extends FixiInitOptions {
   debayer?: FixiDebayer;
   /** Use this pattern instead of the file's. */
   cfaPattern?: FixiCfaPatternName;
+  /**
+   * For a channel of an RGB XISF image (one HDU per channel), read the whole
+   * image instead: `shape` [w, h, 3], `color` "rgb".
+   */
+  combineRgb?: boolean;
 }
 
 interface FixiScaling {
@@ -199,7 +204,8 @@ interface FixiTypedImage {
   compression?: FixiCompression;
   /** Raw colour frame: its colour filter array, debayered or not. */
   cfa?: FixiCfa;
-  /** "rgb" when debayered: `data` holds the R, G and B planes in turn. */
+  /** "rgb" for a colour image (debayered, or RGB XISF read whole): `data`
+   * holds the R, G and B planes in turn. */
   color?: "rgb";
 }
 

@@ -162,8 +162,10 @@ Both run once over the mosaic, monomorphised per output type, no
 - Pixel values, the magnifier, regions and WCS work on the plane
   geometry; pixel readout reports R, G, B.
 - `JS9.Load` / `imageOpts` accept `debayer` and pass it to the adapter.
-- Out of scope there: generic 3-plane cubes as colour, XISF RGB images
-  (three logical HDUs today) as one colour image.
+- Out of scope there: generic 3-plane cubes as colour.
+- Follow-up (0.20.0): XISF RGB images, listed as one logical HDU per
+  channel, are read whole with `combine_rgb` / `combineRgb` and reach JS9
+  as the same kind of colour HDU (on by default in the JS9 adapter).
 
 ## Tests
 

@@ -237,7 +237,30 @@ function makeBayerFITS() {
   return Buffer.concat([header, data, padding]);
 }
 
+// A W x H RGB XISF image (UInt16, planar): channel c holds 1000 * (c + 1) + x + 10 * y.
+function makeRgbXisf(w = 6, h = 4) {
+  const data = Buffer.alloc(w * h * 3 * 2);
+  for (let c = 0; c < 3; c += 1) {
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        data.writeUInt16LE(1000 * (c + 1) + x + 10 * y, 2 * (c * w * h + y * w + x));
+      }
+    }
+  }
+  const xml = (offset) =>
+    '<?xml version="1.0" encoding="UTF-8"?><xisf version="1.0" xmlns="http://www.pixinsight.com/xisf">' +
+    `<Image geometry="${w}:${h}:3" sampleFormat="UInt16" colorSpace="RGB" location="attachment:${String(offset).padStart(8, "0")}:${data.length}">` +
+    '<FITSKeyword name="OBJECT" value="\'RGB TEST\'" comment=""/></Image></xisf>';
+  const headerLength = Buffer.byteLength(xml(0));
+  const offset = 16 + headerLength;
+  const head = Buffer.alloc(16);
+  head.write("XISF0100", 0, "ascii");
+  head.writeUInt32LE(headerLength, 8);
+  return Buffer.concat([head, Buffer.from(xml(offset), "utf8"), data]);
+}
+
 module.exports = {
+  makeRgbXisf,
   BAYER_W,
   BAYER_H,
   bayerPlanes,

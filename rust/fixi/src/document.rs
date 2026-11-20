@@ -313,6 +313,11 @@ impl Document {
     /// [`Image::cfa`]; with [`ReadOptions::debayer`] it comes back as three
     /// planes, R, G, B (spec 10).
     pub fn read_image(&self, index: usize, options: &ReadOptions) -> Result<Image, Error> {
+        if options.combine_rgb {
+            if let Some(image) = self.read_rgb(index, options)? {
+                return Ok(image);
+            }
+        }
         let Some(method) = options.debayer else {
             let mut image = self.decode_image(index, options)?;
             image.cfa = self.cfa_of(&mut image, options);
@@ -350,6 +355,29 @@ impl Document {
             cfa::debayer_image(&mut image, &cfa, start(0), start(1), method)?;
         }
         Ok(image)
+    }
+
+    /// The R, G and B channels of an RGB XISF image as one `[w, h, 3]`
+    /// image, or None when HDU `index` is not a channel of one.
+    fn read_rgb(&self, index: usize, options: &ReadOptions) -> Result<Option<Image>, Error> {
+        #[cfg(feature = "xisf")]
+        if let Parsed::Xisf(parsed) = &self.parsed {
+            let Some(first) = parsed.rgb_first_channel(index) else {
+                return Ok(None);
+            };
+            let mut single = options.clone();
+            single.combine_rgb = false;
+            single.debayer = None;
+            single.cfa_pattern = None;
+            let planes = [
+                self.decode_image(first, &single)?,
+                self.decode_image(first + 1, &single)?,
+                self.decode_image(first + 2, &single)?,
+            ];
+            return combine_rgb(planes).map(Some);
+        }
+        let _ = (index, options);
+        Ok(None)
     }
 
     /// The CFA of a decoded image: the override, else what the decoder found
@@ -532,4 +560,59 @@ impl std::fmt::Debug for Document {
 /// Whether `bytes` start with the XISF 1.0 signature.
 pub fn is_xisf(bytes: &[u8]) -> bool {
     bytes.starts_with(b"XISF0100")
+}
+
+/// Stacks three single-channel images (same shape and type) into one colour
+/// image, R, G, B planes in turn; the header is the first channel's, made 3-D.
+#[cfg(feature = "xisf")]
+fn combine_rgb(planes: [Image; 3]) -> Result<Image, Error> {
+    use crate::header::Value;
+    use crate::image::PixelData;
+    let [r, g, b] = planes;
+    if g.shape != r.shape || b.shape != r.shape || g.data.dtype() != r.data.dtype() || b.data.dtype() != r.data.dtype() {
+        return Err(Error::InvalidArgument(format!("HDU {}: RGB channels differ in shape or type", r.index)));
+    }
+    macro_rules! stack {
+        ($($variant:ident),*) => {
+            match (r.data, g.data, b.data) {
+                $((PixelData::$variant(mut x), PixelData::$variant(y), PixelData::$variant(z)) => {
+                    x.extend(y);
+                    x.extend(z);
+                    PixelData::$variant(x)
+                })*
+                _ => unreachable!("dtypes checked above"),
+            }
+        };
+    }
+    let finite_min = |a: f64, b: f64| if a.is_nan() { b } else if b.is_nan() { a } else { a.min(b) };
+    let finite_max = |a: f64, b: f64| if a.is_nan() { b } else if b.is_nan() { a } else { a.max(b) };
+    let mut out = Image {
+        index: r.index,
+        extname: None,
+        format: r.format,
+        naxis: 3,
+        shape: vec![r.shape[0], r.shape[1], 3],
+        output: r.output,
+        data: PixelData::U8(Vec::new()),
+        scaling: r.scaling,
+        min: finite_min(finite_min(r.min, g.min), b.min),
+        max: finite_max(finite_max(r.max, g.max), b.max),
+        blank_count: r.blank_count + g.blank_count + b.blank_count,
+        nan_count: r.nan_count + g.nan_count + b.nan_count,
+        header: r.header,
+        properties: r.properties,
+        warnings: [r.warnings, g.warnings, b.warnings].concat(),
+        compression: r.compression,
+        compressed_header: r.compressed_header,
+        cfa: None,
+    };
+    out.data = stack!(U8, I8, I16, U16, I32, U32, I64, U64, F32, F64);
+    let h = &mut out.header;
+    h.insert("NAXIS", Value::Int(3));
+    h.insert("NAXIS3", Value::Int(3));
+    h.insert("CTYPE3", Value::String("RGB".into()));
+    h.insert("FIXI_COLORSPACE", Value::String("RGB".into()));
+    h.remove("FIXI_CHANNEL");
+    h.remove("EXTNAME");
+    Ok(out)
 }

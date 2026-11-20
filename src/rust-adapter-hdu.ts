@@ -194,6 +194,9 @@ namespace FixiRustAdapterHdu {
       throw new Error(`unknown debayer method '${debayer}' (bilinear, superpixel, none)`);
     }
     const out: FixiReadImageOptions = { debayer: debayer as FixiDebayer };
+    // RGB XISF images as one colour image (default), not three HDUs.
+    const combine = pick("combineRgb");
+    out.combineRgb = combine === undefined ? true : combine !== false && combine !== "false";
     const pattern = pick("cfaPattern");
     if (pattern) {
       out.cfaPattern = String(pattern).trim().toUpperCase() as FixiCfaPatternName;
