@@ -130,7 +130,9 @@ Rules:
 - Works on in-memory and lazy documents (spec 7): `edit_header` reads no
   data except for the `CHECKSUM`-without-`DATASUM` case.
 
-Phase 2, tile-compressed images: the image header shown to the user is the
+Phase 2, tile-compressed images (done in 0.22.0: the image's own keywords
+are edited in place in the table header; `ZHECKSUM` is removed after an
+edit, since recomputing it would mean decompressing): the image header shown to the user is the
 one reconstructed from the compressed table's header (spec 1). Editing it
 means editing the table's header: editable cards are mapped back (an
 image keyword is stored under its own name, the structural ones as

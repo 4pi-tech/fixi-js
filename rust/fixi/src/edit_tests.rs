@@ -260,12 +260,91 @@ fn a_lazy_document_edits_the_same_and_reads_no_data_for_it() {
     assert_eq!(parts, memory);
 }
 
+fn fixture(rel: &str) -> Vec<u8> {
+    std::fs::read(format!("{}/../../test/data/{}", env!("CARGO_MANIFEST_DIR"), rel)).unwrap()
+}
+
 #[test]
-fn compressed_and_xisf_headers_are_not_editable_yet() {
-    let path = format!("{}/../../test/data/compressed/tiles/cube.rice.fits.fz", env!("CARGO_MANIFEST_DIR"));
-    let d = doc(&std::fs::read(path).unwrap());
-    assert!(matches!(d.editable_cards(1), Err(Error::Unsupported { .. })));
-    assert!(d.editable_cards(0).is_ok(), "the empty primary is plain FITS");
+fn a_compressed_image_s_own_cards_are_editable_and_its_compression_locked() {
+    let bytes = fixture("compressed/tiles/int16-blank.rice.fits.fz");
+    let d = doc(&bytes);
+    let cards = d.editable_cards(1).unwrap();
+    let keys: Vec<&str> = cards.iter().map(|c| c.keyword.as_str()).collect();
+    assert_eq!(keys, ["EXTNAME", "OBJECT", "FILTER", "HISTORY"], "Z*, TTYPE1 and the table's structure are locked");
+
+    let mut edits = same(&cards);
+    edits[1].value = Some(Value::String("M57, edited".into()));
+    edits.push(CardEdit { keyword: "OBSERVER".into(), value: Some(Value::String("me".into())), comment: None, original: None });
+    let (out, warnings) = edit(&bytes, 1, &edits, &HeaderEditOptions::default()).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    let back = doc(&out);
+    // The image header (reconstructed from the table's) carries the edit...
+    let image = back.header(1).unwrap();
+    assert_eq!(image.get_str("OBJECT"), Some("M57, edited"));
+    assert_eq!(image.get_str("OBSERVER"), Some("me"));
+    // ...the compression is untouched, the pixels identical, the table's checksum valid.
+    let table = &back.hdus()[1].header;
+    for key in ["ZIMAGE", "ZCMPTYPE", "ZTILE1", "ZNAME1", "ZVAL2", "TFORM1"] {
+        assert_eq!(table.get(key), d.hdus()[1].header.get(key), "{key}");
+    }
+    // Bytes, not values: BLANK pixels are NaN, and NaN != NaN.
+    assert_eq!(back.read_image(1, &ReadOptions::default()).unwrap().data.as_bytes(), d.read_image(1, &ReadOptions::default()).unwrap().data.as_bytes());
+    assert!(back.verify_checksums().unwrap().is_empty(), "{:?}", back.verify_checksums());
+}
+
+#[test]
+fn compression_keywords_are_refused() {
+    let bytes = fixture("compressed/tiles/cube.rice.fits.fz");
+    let d = doc(&bytes);
+    let base = same(&d.editable_cards(1).unwrap());
+    for (key, value) in [("ZCMPTYPE", Value::String("GZIP_1".into())), ("ZTILE1", Value::Int(8)), ("TTYPE1", Value::String("X".into())), ("ZHECKSUM", Value::String("x".into()))] {
+        let mut edits = base.clone();
+        edits.push(CardEdit { keyword: key.into(), value: Some(value), comment: None, original: None });
+        let err = d.edit_header(1, &edits, &HeaderEditOptions::default()).unwrap_err();
+        assert!(err.to_string().contains(key), "{key}: {err}");
+    }
+    // An ordinary keyword starting with Z is not a compression keyword.
+    let mut edits = base.clone();
+    edits.push(CardEdit { keyword: "ZEROPT".into(), value: Some(Value::Float(25.1)), comment: None, original: None });
+    assert!(d.edit_header(1, &edits, &HeaderEditOptions::default()).is_ok());
+}
+
+#[test]
+fn zhecksum_is_kept_while_nothing_changes_and_dropped_after_an_edit() {
+    // A ZHECKSUM card in the spare room of the table header (as fpack -C
+    // would write one); the table's own CHECKSUM no longer matches it.
+    let mut bytes = fixture("compressed/tiles/int16-blank.rice.fits.fz");
+    let header_start = 2880;
+    let text = String::from_utf8_lossy(&bytes[header_start..header_start + 2880]).to_string();
+    let end_line = (0..36).find(|i| text[i * 80..i * 80 + 3] == *"END").unwrap();
+    let zhecksum = format!("{:<80}", "ZHECKSUM= 'AAAAAAAAAAAAAAAA'   / HDU checksum of the uncompressed image");
+    let end = format!("{:<80}", "END");
+    bytes[header_start + end_line * 80..header_start + end_line * 80 + 80].copy_from_slice(zhecksum.as_bytes());
+    bytes[header_start + (end_line + 1) * 80..header_start + (end_line + 2) * 80].copy_from_slice(end.as_bytes());
+
+    let d = doc(&bytes);
+    let cards = d.editable_cards(1).unwrap();
+    assert!(cards.iter().all(|c| c.keyword != "ZHECKSUM"));
+    let options = HeaderEditOptions { checksum: ChecksumPolicy::Remove };
+    let (kept, warnings) = edit(&bytes, 1, &same(&cards), &options).unwrap();
+    assert!(warnings.iter().all(|w| w.code != "zhecksum_dropped"));
+    assert!(doc(&kept).hdus()[1].header.get("ZHECKSUM").is_some());
+
+    let mut edits = same(&cards);
+    edits[1].value = Some(Value::String("changed".into()));
+    let (out, warnings) = edit(&bytes, 1, &edits, &options).unwrap();
+    assert!(warnings.iter().any(|w| w.code == "zhecksum_dropped"), "{warnings:?}");
+    let back = doc(&out);
+    assert!(back.hdus()[1].header.get("ZHECKSUM").is_none());
+    // Bytes, not values: BLANK pixels are NaN, and NaN != NaN.
+    assert_eq!(back.read_image(1, &ReadOptions::default()).unwrap().data.as_bytes(), d.read_image(1, &ReadOptions::default()).unwrap().data.as_bytes());
+}
+
+#[test]
+fn xisf_headers_are_not_editable_yet() {
+    let d = doc(&fixture("xisf/MasterDark480s2x2.xisf"));
+    assert!(matches!(d.editable_cards(0), Err(Error::Unsupported { .. })));
 }
 
 #[test]

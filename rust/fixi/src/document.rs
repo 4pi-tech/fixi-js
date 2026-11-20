@@ -465,7 +465,7 @@ impl Document {
     /// checksums. Uncompressed FITS HDUs only, in this phase.
     pub fn editable_cards(&self, index: usize) -> Result<Vec<EditableCard>, Error> {
         let hdu = self.editable_hdu(index)?;
-        Ok(edit::editable(&hdu.records))
+        Ok(edit::editable(&hdu.records, hdu.tiled.is_some()))
     }
 
     fn editable_hdu(&self, index: usize) -> Result<&fits::ParsedHdu, Error> {
@@ -473,9 +473,6 @@ impl Document {
             return Err(Error::Unsupported { hdu: Some(index), what: "editing an XISF header".to_string() });
         };
         let hdu = hdus.get(index).ok_or(Error::IndexOutOfRange { index, count: hdus.len() })?;
-        if hdu.tiled.is_some() {
-            return Err(Error::Unsupported { hdu: Some(index), what: "editing a tile-compressed image's header".to_string() });
-        }
         Ok(hdu)
     }
 
@@ -522,7 +519,7 @@ impl Document {
             }
         }
 
-        let rebuilt = edit::rebuild(index, &hdu.records, cards, sums)?;
+        let rebuilt = edit::rebuild(index, hdu.tiled.is_some(), &hdu.records, cards, sums)?;
         warnings.extend(rebuilt.warnings);
         let new_header = rebuilt.blocks;
         let length = header_start as u64 + new_header.len() as u64 + (total - hdu.data_offset as u64);

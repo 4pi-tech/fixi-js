@@ -35,7 +35,7 @@ pub use analysis::{
 };
 pub use cfa::{Cfa, CfaPattern, CfaSource, Channel, Debayer};
 pub use edit::{
-    is_locked_keyword, is_managed_keyword, CardEdit, ChecksumPolicy, EditableCard, HeaderEditOptions, HeaderEditResult, Part,
+    is_compression_keyword, is_locked_keyword, is_managed_keyword, CardEdit, ChecksumPolicy, EditableCard, HeaderEditOptions, HeaderEditResult, Part,
 };
 pub use document::{is_xisf, Compliance, Document, Format, ParseOptions};
 pub use error::{Error, Warning};

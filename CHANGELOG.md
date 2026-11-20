@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.22.0
+
+Editing the header of a tile-compressed image (spec 11, phase 2).
+
+- The image's own keywords sit verbatim in the compressed table's header:
+  `editable_cards` / `edit_header` on a compressed HDU edit them there, with
+  the same rules as phase 1 (byte-identical untouched cards and files,
+  locked cards in place, checksums kept valid). The tiles and the heap are
+  never read: the new file is the new table header and ranges of the old.
+- Locked besides the structural keywords: the compression keywords
+  (`ZIMAGE`, `ZCMPTYPE`, `ZBITPIX`, `ZNAXIS`/`ZNAXISn`, `ZTILEn`,
+  `ZNAMEn`/`ZVALn`, `ZQUANTIZ`, `ZDITHER0`, `ZSIMPLE`, `ZTENSION`, `ZEXTEND`,
+  `ZPCOUNT`, `ZGCOUNT`, `ZBLANK`, `ZSCALE`, `ZZERO`, …) and the table's
+  column description (`TTYPEn`, `TUNITn`, `TDISPn`).
+  `is_compression_keyword()`. An ordinary keyword starting with Z
+  (`ZEROPT`) stays editable.
+- `ZHECKSUM` (the uncompressed image's header checksum) is kept while
+  nothing changes and removed after an edit, with a `zhecksum_dropped`
+  warning: it cannot be recomputed without decompressing. `ZDATASUM` stays
+  valid (the pixels do not change).
+- Tests: every `.fz` fixture comes back identical when nothing changes; an
+  edited compressed image keeps its pixels (byte for byte), its compression
+  keywords and a valid table checksum; compression keywords refused;
+  ZHECKSUM kept / dropped; Node test on a fixture.
+
 ## 0.21.0
 
 Editing headers in place (spec 11, phase 1: uncompressed FITS, images and

@@ -49,6 +49,21 @@ async function run() {
     doc.close();
   }
 
+  // A tile-compressed image (phase 2): its own cards edited, its tiles untouched.
+  const fz = fs.readFileSync(path.join(__dirname, "data", "compressed", "tiles", "int16-blank.rice.fits.fz"));
+  const fzDoc = await Fixi.open(asBlob(fz), { baseURL: distDir });
+  const fzCards = await fzDoc.editableCards(1);
+  assert.ok(!fzCards.some((c) => /^(Z|TTYPE|TFORM)/.test(c.keyword) && c.keyword !== "ZEROPT"), "compression keywords locked");
+  const fzEdits = fzCards.map((c) => ({ keyword: c.keyword, value: c.keyword === "OBJECT" ? "edited" : c.value, valueType: c.valueType, comment: c.comment, original: c.position }));
+  const fzEdited = await bytesOf(Fixi.editedBlob(asBlob(fz), await fzDoc.editHeader(1, fzEdits)));
+  const fzHeader = await Fixi.getHeader(fzEdited, 1, { baseURL: distDir });
+  assert.equal(fzHeader.find((c) => c.keyword === "OBJECT").value, "edited");
+  const fzBefore = await Fixi.readImage(fz, 1, { baseURL: distDir, output: "native" });
+  const fzAfter = await Fixi.readImage(fzEdited, 1, { baseURL: distDir, output: "native" });
+  assert.deepEqual(fzAfter.data, fzBefore.data, "same pixels after editing a compressed header");
+  await assert.rejects(fzDoc.editHeader(1, [...fzEdits, { keyword: "ZCMPTYPE", value: "GZIP_1" }]), /ZCMPTYPE/);
+  fzDoc.close();
+
   // Refused: a locked keyword.
   const small = asBlob(fs.readFileSync(path.join(__dirname, "data", "fits", "M31.fits")));
   const doc = await Fixi.open(small, { baseURL: distDir });

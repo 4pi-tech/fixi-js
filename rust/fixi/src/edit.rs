@@ -25,6 +25,30 @@ pub fn is_locked_keyword(keyword: &str) -> bool {
         })
 }
 
+/// For a tile-compressed image (spec 11, phase 2): the compression keywords
+/// and the description of the table that carries the compressed tiles,
+/// besides [`is_locked_keyword`]. The image's own keywords sit in the same
+/// header, verbatim, and stay editable.
+pub fn is_compression_keyword(keyword: &str) -> bool {
+    const PLAIN: [&str; 19] = [
+        "ZIMAGE", "ZCMPTYPE", "ZBITPIX", "ZNAXIS", "ZMASKCMP", "ZSIMPLE", "ZTENSION", "ZEXTEND", "ZBLOCKED",
+        "ZPCOUNT", "ZGCOUNT", "ZQUANTIZ", "ZDITHER0", "ZBLANK", "ZSCALE", "ZZERO", "ZHECKSUM", "ZDATASUM", "ZTHEAP",
+    ];
+    const NUMBERED: [&str; 7] = ["ZNAXIS", "ZTILE", "ZNAME", "ZVAL", "TTYPE", "TUNIT", "TDISP"];
+    PLAIN.contains(&keyword)
+        || NUMBERED.iter().any(|prefix| {
+            keyword
+                .strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// Locked in this HDU: structural keywords, and for a tile-compressed image
+/// its compression keywords too.
+pub(crate) fn is_locked_in(keyword: &str, tiled: bool) -> bool {
+    is_locked_keyword(keyword) || (tiled && is_compression_keyword(keyword))
+}
+
 /// Rewritten by fixi on every edit, never by the caller.
 pub fn is_managed_keyword(keyword: &str) -> bool {
     keyword == "CHECKSUM" || keyword == "DATASUM"
@@ -113,10 +137,10 @@ fn invalid(hdu: usize, keyword: &str, why: impl std::fmt::Display) -> Error {
 }
 
 /// The editable cards among an HDU's parsed cards.
-pub(crate) fn editable(records: &[Card]) -> Vec<EditableCard> {
+pub(crate) fn editable(records: &[Card], tiled: bool) -> Vec<EditableCard> {
     records
         .iter()
-        .filter(|c| c.kind != CardKind::End && !is_locked_keyword(&c.keyword) && !is_managed_keyword(&c.keyword))
+        .filter(|c| c.kind != CardKind::End && !is_locked_in(&c.keyword, tiled) && !is_managed_keyword(&c.keyword))
         .enumerate()
         .map(|(position, c)| EditableCard {
             position,
@@ -137,10 +161,13 @@ fn is_commentary_keyword(keyword: &str) -> bool {
 }
 
 /// The card(s) for one edit, with its warnings.
-fn card_for(hdu: usize, edit: &CardEdit, originals: &[EditableCard], warnings: &mut Vec<Warning>) -> Result<Vec<Card>, Error> {
+fn card_for(hdu: usize, tiled: bool, edit: &CardEdit, originals: &[EditableCard], warnings: &mut Vec<Warning>) -> Result<Vec<Card>, Error> {
     let keyword = edit.keyword.trim();
     if is_locked_keyword(keyword) {
         return Err(invalid(hdu, keyword, "describes the data and cannot be edited"));
+    }
+    if tiled && is_compression_keyword(keyword) {
+        return Err(invalid(hdu, keyword, "describes the compression and cannot be edited"));
     }
     if is_managed_keyword(keyword) {
         return Err(invalid(hdu, keyword, "is rewritten by fixi (checksums)"));
@@ -233,12 +260,34 @@ pub(crate) struct Checksums {
 
 pub(crate) fn rebuild(
     hdu: usize,
+    tiled: bool,
     records: &[Card],
     edits: &[CardEdit],
     sums: Option<Checksums>,
 ) -> Result<Rebuilt, Error> {
-    let originals = editable(records);
+    let originals = editable(records, tiled);
     let mut warnings = Vec::new();
+
+    // ZHECKSUM is the checksum of the uncompressed image's header, which an
+    // edit changes and which is not rebuilt here: kept while nothing
+    // changed, dropped (with a warning) otherwise. ZDATASUM stays: the
+    // pixels do not change.
+    let unchanged = edits.len() == originals.len()
+        && edits.iter().enumerate().all(|(i, e)| {
+            let o = &originals[i];
+            e.original == Some(i)
+                && e.keyword.trim() == o.keyword
+                && e.value == o.value
+                && e.comment.as_deref().unwrap_or("").trim() == o.comment.as_deref().unwrap_or("").trim()
+        });
+    let drop_zhecksum = tiled && !unchanged && records.iter().any(|c| c.keyword == "ZHECKSUM");
+    if drop_zhecksum {
+        warnings.push(Warning::new(
+            "zhecksum_dropped",
+            Some(hdu),
+            format!("HDU {}: ZHECKSUM (the uncompressed image's header checksum) no longer applies and was removed", hdu),
+        ));
+    }
 
     // Kept checksum cards stay where they were: the file's own lines (order,
     // comments, a DATASUM's padding), only the CHECKSUM's sixteen characters
@@ -274,7 +323,9 @@ pub(crate) fn rebuild(
                 Some(c) => c,
                 None => continue,
             }
-        } else if is_locked_keyword(&card.keyword) {
+        } else if drop_zhecksum && card.keyword == "ZHECKSUM" {
+            continue;
+        } else if is_locked_in(&card.keyword, tiled) {
             card.clone()
         } else {
             in_prefix = false;
@@ -303,7 +354,7 @@ pub(crate) fn rebuild(
         if let Some(p) = edit.original {
             flush(&mut out, p);
         }
-        out.extend(card_for(hdu, edit, &originals, &mut warnings)?);
+        out.extend(card_for(hdu, tiled, edit, &originals, &mut warnings)?);
         if let Some(p) = edit.original {
             flush(&mut out, p + 1);
         }
