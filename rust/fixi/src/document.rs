@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
+use crate::cfa::{self, Cfa, Debayer};
 use crate::error::{Error, Warning};
 use crate::source::{read_range, ByteSource};
 use crate::fits;
@@ -308,8 +309,62 @@ impl Document {
         &self.warnings
     }
 
-    /// Decodes the image of HDU `index`.
+    /// Decodes the image of HDU `index`. A raw colour frame reports its
+    /// [`Image::cfa`]; with [`ReadOptions::debayer`] it comes back as three
+    /// planes, R, G, B (spec 10).
     pub fn read_image(&self, index: usize, options: &ReadOptions) -> Result<Image, Error> {
+        let Some(method) = options.debayer else {
+            let mut image = self.decode_image(index, options)?;
+            image.cfa = self.cfa_of(&mut image, options);
+            return Ok(image);
+        };
+        if options.output == OutputType::Native {
+            return Err(Error::InvalidArgument(format!(
+                "HDU {}: debayering needs f32 or f64 output, not native",
+                index
+            )));
+        }
+        if options.stride.is_some() {
+            return Err(Error::InvalidArgument(format!(
+                "HDU {}: debayering cannot be combined with a stride",
+                index
+            )));
+        }
+        let mut options = options.clone();
+        if let (Debayer::Superpixel, Some(region)) = (method, options.region.as_mut()) {
+            // Whole 2 x 2 cells: round the box outward to even bounds (inward
+            // at the edge of an odd-sized frame).
+            let header = self.header(index)?;
+            for d in 0..region.start.len().min(region.end.len()).min(2) {
+                let size = header.get_i64(&format!("NAXIS{}", d + 1)).unwrap_or(0).max(0) as usize;
+                region.start[d] -= region.start[d] % 2;
+                if region.end[d] != usize::MAX && region.end[d] % 2 == 1 {
+                    region.end[d] = if region.end[d] < size { region.end[d] + 1 } else { region.end[d] - 1 };
+                }
+            }
+        }
+        let mut image = self.decode_image(index, &options)?;
+        image.cfa = self.cfa_of(&mut image, &options);
+        if let Some(cfa) = image.cfa.clone() {
+            let start = |d: usize| options.region.as_ref().and_then(|r| r.start.get(d).copied()).unwrap_or(0);
+            cfa::debayer_image(&mut image, &cfa, start(0), start(1), method)?;
+        }
+        Ok(image)
+    }
+
+    /// The CFA of a decoded image: the override, else what the decoder found
+    /// (XISF element), else the header.
+    fn cfa_of(&self, image: &mut Image, options: &ReadOptions) -> Option<Cfa> {
+        if let Some(pattern) = options.cfa_pattern {
+            return cfa::overridden(image, pattern);
+        }
+        if image.cfa.is_some() {
+            return image.cfa.clone();
+        }
+        cfa::detect(image)
+    }
+
+    fn decode_image(&self, index: usize, options: &ReadOptions) -> Result<Image, Error> {
         match &self.parsed {
             Parsed::Fits(hdus) => {
                 let hdu = hdus.get(index).ok_or(Error::IndexOutOfRange {

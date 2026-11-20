@@ -16,6 +16,12 @@ namespace FixiRuntime {
       adapter.options.table = normalized.table;
       adapter.options.image = normalized.image;
       adapter.options.binMode = cfg.globalOpts && cfg.globalOpts.binMode ? cfg.globalOpts.binMode : 's';
+      // Raw colour frames (spec 10): "bilinear" (default), "superpixel" or
+      // "none", and an optional pattern override; each load can override both.
+      adapter.options.debayer = cfg.globalOpts && cfg.globalOpts.debayer ? cfg.globalOpts.debayer : 'bilinear';
+      if (cfg.globalOpts && cfg.globalOpts.cfaPattern) {
+        adapter.options.cfaPattern = cfg.globalOpts.cfaPattern;
+      }
 
       compliance = cfg.fitsCompliance;
       if (!compliance && cfg.globalOpts) {

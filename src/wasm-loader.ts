@@ -564,6 +564,12 @@ namespace FixiWasmRuntime {
     if (options.thumbnail) {
       out.thumbnail = options.thumbnail;
     }
+    if (options.debayer && options.debayer !== "none") {
+      out.debayer = String(options.debayer);
+    }
+    if (options.cfaPattern) {
+      out.cfaPattern = String(options.cfaPattern);
+    }
     return Object.keys(out).length ? JSON.stringify(out) : "";
   }
 

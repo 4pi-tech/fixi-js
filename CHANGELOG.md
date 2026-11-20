@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.19.0
+
+Raw colour frames (spec 10): the colour filter array of a one-shot-colour
+camera's mosaic is detected, and the frame can be debayered into R, G and B
+planes.
+
+- Detection: FITS `BAYERPAT`, `XBAYROFF`, `YBAYROFF` (and `ROWORDER`,
+  reported only), the XISF `ColorFilterArray` element (a `BAYERPAT`
+  FITSKeyword otherwise). `Image::cfa` / the `cfa` field of `readImage`
+  (pattern as written, effective pattern, offsets, row order, source), on
+  every read. The pattern names the cell at the first stored pixel; fixi
+  never reorders rows, so `ROWORDER` does not change it (checked on a ZWO
+  ASIAIR frame of M27). Non-Bayer arrays (X-Trans, CYGM) and `BAYERPAT` on
+  cubes or multi-channel XISF are warnings (`cfa-unsupported`,
+  `cfa-ignored`), never errors.
+- `ReadOptions::debayer` / `{ debayer: "bilinear" | "superpixel" }`: one
+  image, `shape [w, h, 3]` (bilinear: missing colours are means of the
+  nearest pixels of that colour, NaN neighbours skipped) or
+  `[w/2, h/2, 3]` (superpixel: one RGB pixel per 2 x 2 cell, WCS rescaled).
+  Header: `NAXIS3 = 3`, `CTYPE3 = 'RGB'`, `FIXI_CFA`, `FIXI_DEBAYER`,
+  `FIXI_COLORSPACE`; `BAYERPAT` and offsets removed; the raw `cards` stay
+  those of the file. Frames without CFA are read as usual. With a region,
+  the pattern stays aligned (superpixel rounds the box out to whole cells).
+  Not with `native` output, a stride or a thumbnail.
+- `cfaPattern` overrides the file's pattern.
+- JS9 adapter: frames are debayered by default (`debayer: "bilinear"`), set
+  through `configureForJS9`'s `globalOpts.debayer` or per load; a
+  debayered frame is an HDU with `naxis: 3`, `axis: [0, w, h, 3]`,
+  `color: "rgb"` and `cfa`. JS9 needs the matching release to show it in
+  colour.
+- 4144 x 2822 frame in Node (release WASM): raw read 70 ms, superpixel
+  50 ms, bilinear 160 ms.
+- Internals: the region / stride WCS rewrite generalised to fractional
+  starts (`update_wcs`).
+- Tests: patterns, offsets, both algorithms on synthetic mosaics (constant
+  and linear planes exact, NaN neighbours, odd sizes), regions, WCS,
+  overrides, XISF element and keyword, refusals, the ABI, and
+  `test/bayer.test.js` on a generated fixture through `Fixi.readImage` and
+  the JS9 adapter.
+
 ## 0.18.0
 
 Lazy sources (spec 7, part 2): a file can be opened without being loaded

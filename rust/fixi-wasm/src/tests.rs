@@ -348,3 +348,60 @@ fn region_stride_and_thumbnail_options() {
     fixi_doc_close(doc);
 }
 
+
+#[test]
+fn debayer_options_and_cfa_metadata() {
+    // One row of an RGGB mosaic: R G R G.
+    let (doc, _) = open(&small_fits(&["BAYERPAT= 'RGGB    '", "ROWORDER= 'TOP-DOWN'"], &[10, 20, 10, 20]), true);
+
+    let img = read_with(doc, "{}").unwrap();
+    let meta = take_buf(fixi_img_meta(img));
+    assert_eq!(meta["cfa"]["pattern"], "RGGB");
+    assert_eq!(meta["cfa"]["effective"], "RGGB");
+    assert_eq!(meta["cfa"]["xOffset"], 0);
+    assert_eq!(meta["cfa"]["rowOrder"], "TOP-DOWN");
+    assert_eq!(meta["cfa"]["source"], "header");
+    assert!(meta.get("color").is_none());
+    assert_eq!(meta["axes"], json!([4, 1]));
+    fixi_img_free(img);
+
+    for opts in [r#"{"debayer":"none"}"#, r#"{"debayer":null}"#] {
+        let img = read_with(doc, opts).unwrap();
+        assert!(take_buf(fixi_img_meta(img)).get("color").is_none());
+        fixi_img_free(img);
+    }
+
+    let img = read_with(doc, r#"{"debayer":"bilinear"}"#).unwrap();
+    let meta = take_buf(fixi_img_meta(img));
+    assert_eq!(meta["color"], "rgb");
+    assert_eq!(meta["naxis"], 3);
+    assert_eq!(meta["axes"], json!([4, 1, 3]));
+    assert_eq!(meta["header"]["NAXIS3"], 3);
+    assert_eq!(meta["header"]["FIXI_DEBAYER"], "BILINEAR");
+    assert_eq!(fixi_img_data_len(img), 12);
+    // SAFETY: test-only; the image is alive.
+    let data = unsafe { std::slice::from_raw_parts(fixi_img_data_ptr(img) as *const f32, 12) };
+    assert_eq!(&data[..4], &[10.0; 4]);
+    assert_eq!(&data[4..8], &[20.0; 4]);
+    assert!(data[8..].iter().all(|v| v.is_nan()), "no blue pixel on this row");
+    fixi_img_free(img);
+
+    let img = read_with(doc, r#"{"debayer":"bilinear","cfaPattern":"grbg"}"#).unwrap();
+    let meta = take_buf(fixi_img_meta(img));
+    assert_eq!(meta["cfa"]["source"], "override");
+    assert_eq!(meta["header"]["FIXI_CFA"], "GRBG");
+    fixi_img_free(img);
+
+    for bad in [
+        r#"{"debayer":"vng"}"#,
+        r#"{"debayer":1}"#,
+        r#"{"cfaPattern":"CYGM"}"#,
+        r#"{"debayer":"bilinear","output":"native"}"#,
+        r#"{"debayer":"bilinear","stride":[2,1]}"#,
+        r#"{"debayer":"superpixel","thumbnail":64}"#,
+        r#"{"debayer":"superpixel"}"#,
+    ] {
+        assert_eq!(read_with(doc, bad).unwrap_err()["code"], "invalid_argument", "{bad}");
+    }
+    fixi_doc_close(doc);
+}

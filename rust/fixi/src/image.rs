@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::cfa::{Cfa, CfaPattern, Debayer};
 use crate::document::Format;
 use crate::error::Warning;
 use crate::hdu::Compression;
@@ -37,6 +38,13 @@ pub struct ReadOptions {
     /// Keep every n-th pixel along each axis (decimation, nearest sample;
     /// default 1). Axes not listed keep every pixel.
     pub stride: Option<Vec<usize>>,
+    /// Debayer a raw colour frame (one with a [`Cfa`]) into three planes,
+    /// R, G, B (spec 10). Ignored for an image without CFA. Needs F32 or
+    /// F64 output; cannot be combined with `stride`.
+    pub debayer: Option<Debayer>,
+    /// Use this pattern instead of the file's (`BAYERPAT`, XISF
+    /// `ColorFilterArray`), for files whose header is wrong or missing.
+    pub cfa_pattern: Option<CfaPattern>,
 }
 
 impl ReadOptions {
@@ -57,6 +65,18 @@ impl ReadOptions {
     /// The same options, keeping every `stride[d]`-th pixel along axis `d`.
     pub fn with_stride(mut self, stride: Vec<usize>) -> Self {
         self.stride = Some(stride);
+        self
+    }
+
+    /// The same options, debayering raw colour frames with `method`.
+    pub fn with_debayer(mut self, method: Debayer) -> Self {
+        self.debayer = Some(method);
+        self
+    }
+
+    /// The same options, taking `pattern` as the frame's CFA.
+    pub fn with_cfa_pattern(mut self, pattern: CfaPattern) -> Self {
+        self.cfa_pattern = Some(pattern);
         self
     }
 }
@@ -260,6 +280,9 @@ pub struct Image {
     /// Header of the compressed table the image came from (`header` is the
     /// reconstructed image header).
     pub compressed_header: Option<Header>,
+    /// Colour filter array of a raw colour frame (spec 10), debayered or not.
+    /// It describes the whole stored frame, whatever region was read.
+    pub cfa: Option<Cfa>,
 }
 
 impl Image {

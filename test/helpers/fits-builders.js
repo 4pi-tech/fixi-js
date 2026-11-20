@@ -195,7 +195,53 @@ function makeSimpleWcsHeaderText() {
   ].join("\n");
 }
 
+// Raw colour frame (spec 10): a 64 x 48 RGGB mosaic, unsigned 16-bit
+// (BZERO 32768), sampling three linear planes, so that bilinear debayering
+// gives them back exactly away from the borders.
+const BAYER_W = 64;
+const BAYER_H = 48;
+function bayerPlanes(x, y) {
+  return [1000 + 10 * x, 2000 + 5 * y, 3000 + 3 * x + 2 * y];
+}
+function makeBayerFITS() {
+  const header = buildHeader([
+    fitLogicalCard("SIMPLE", true),
+    fitIntCard("BITPIX", 16),
+    fitIntCard("NAXIS", 2),
+    fitIntCard("NAXIS1", BAYER_W),
+    fitIntCard("NAXIS2", BAYER_H),
+    fitIntCard("BZERO", 32768),
+    fitIntCard("BSCALE", 1),
+    fitStringCard("BAYERPAT", "RGGB"),
+    fitIntCard("XBAYROFF", 0),
+    fitIntCard("YBAYROFF", 0),
+    fitStringCard("ROWORDER", "BOTTOM-UP"),
+    fitStringCard("CTYPE1", "RA---TAN"),
+    fitStringCard("CTYPE2", "DEC--TAN"),
+    fitIntCard("CRPIX1", 32),
+    fitIntCard("CRPIX2", 24),
+    fitCard("CDELT1  =              -0.0005"),
+    fitCard("CDELT2  =               0.0005"),
+    fitCard("CRVAL1  =                300.0"),
+    fitCard("CRVAL2  =                 22.7")
+  ]);
+  const cell = [0, 1, 1, 2]; // RGGB: (0,0) R, (1,0) G, (0,1) G, (1,1) B
+  const data = Buffer.alloc(BAYER_W * BAYER_H * 2);
+  for (let y = 0; y < BAYER_H; y += 1) {
+    for (let x = 0; x < BAYER_W; x += 1) {
+      const value = bayerPlanes(x, y)[cell[(x % 2) + 2 * (y % 2)]];
+      data.writeInt16BE(value - 32768, 2 * (y * BAYER_W + x));
+    }
+  }
+  const padding = Buffer.alloc((2880 - (data.length % 2880)) % 2880);
+  return Buffer.concat([header, data, padding]);
+}
+
 module.exports = {
+  BAYER_W,
+  BAYER_H,
+  bayerPlanes,
+  makeBayerFITS,
   BLANK_I16_INDEXES,
   makeCubeFITS,
   makeBlankI16FITS,

@@ -13,6 +13,7 @@
 pub mod analysis;
 #[cfg(feature = "xisf")]
 mod compression;
+pub mod cfa;
 mod document;
 mod error;
 mod fits;
@@ -31,6 +32,7 @@ mod xisf;
 pub use analysis::{
     star_metrics, star_metrics_f64, zscale, zscale_f64, StarMetrics, StarMetricsOptions, ZscaleOptions, ZscaleResult,
 };
+pub use cfa::{Cfa, CfaPattern, CfaSource, Channel, Debayer};
 pub use document::{is_xisf, Compliance, Document, Format, ParseOptions};
 pub use error::{Error, Warning};
 pub use hdu::{Compression, Hdu, HduKind};
@@ -65,3 +67,5 @@ mod header_tests;
 mod write_tests;
 #[cfg(test)]
 mod source_tests;
+#[cfg(test)]
+mod cfa_tests;

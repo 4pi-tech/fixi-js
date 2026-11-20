@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use fixi::{
-    Card, CardKind, Compliance, Document, Error, Format, Hdu, Header, Image, OutputType, ParseOptions, PixelData,
+    Card, CardKind, CfaPattern, Compliance, Debayer, Document, Error, Format, Hdu, Header, Image, OutputType, ParseOptions, PixelData,
     ReadOptions, Region, StarMetrics, StarMetricsOptions, Value, Warning, ZscaleOptions,
 };
 use serde::Serialize;
@@ -372,8 +372,22 @@ fn read_options(raw: &[u8]) -> Result<ImageRequest, String> {
                 .ok_or_else(|| format!("thumbnail must be a positive integer, got {}", v))?,
         ),
     };
+    match map.get("debayer") {
+        None | Some(Json::Null) => {}
+        Some(Json::String(s)) if s == "none" => {}
+        Some(Json::String(s)) => options = options.with_debayer(s.parse::<Debayer>().map_err(|e| e.to_string())?),
+        Some(other) => return Err(format!("debayer must be a string, got {}", other)),
+    }
+    match map.get("cfaPattern") {
+        None | Some(Json::Null) => {}
+        Some(Json::String(s)) => options = options.with_cfa_pattern(s.parse::<CfaPattern>().map_err(|e| e.to_string())?),
+        Some(other) => return Err(format!("cfaPattern must be a string, got {}", other)),
+    }
     if thumbnail.is_some() && (options.region.is_some() || options.stride.is_some()) {
         return Err("thumbnail cannot be combined with region or stride".to_string());
+    }
+    if thumbnail.is_some() && options.debayer.is_some() {
+        return Err("thumbnail cannot be combined with debayer".to_string());
     }
     Ok(ImageRequest { options, thumbnail })
 }
@@ -822,6 +836,22 @@ fn image_json(image: &Image) -> Json {
     }
     if let Some(h) = &image.compressed_header {
         out.insert("compressedHeader".into(), header_json(h));
+    }
+    if let Some(cfa) = &image.cfa {
+        out.insert(
+            "cfa".into(),
+            json!({
+                "pattern": cfa.pattern.as_str(),
+                "effective": cfa.effective().as_str(),
+                "xOffset": cfa.x_offset,
+                "yOffset": cfa.y_offset,
+                "rowOrder": cfa.row_order,
+                "source": cfa.source.as_str(),
+            }),
+        );
+    }
+    if image.header.get_str("FIXI_DEBAYER").is_some() {
+        out.insert("color".into(), json!("rgb"));
     }
     if image.format == Format::Xisf {
         let properties: &BTreeMap<String, Value> = &image.properties;

@@ -68,6 +68,10 @@ interface FixiImageResult {
   compression?: FixiCompression;
   /** Header of the compressed table (`header` is the image's). */
   compressedHeader?: Record<string, any>;
+  /** Raw colour frame: its colour filter array (spec 10). */
+  cfa?: FixiCfa;
+  /** "rgb" when debayered: `image` holds the R, G and B planes in turn. */
+  color?: "rgb";
 }
 
 interface FixiWarning {
@@ -113,6 +117,25 @@ type FixiTypedArray =
 /** Pixel representation for `Fixi.readImage` (spec 3). */
 type FixiOutputType = "f32" | "f64" | "native";
 
+/** Debayering of raw colour frames (spec 10); "none" keeps the mosaic. */
+type FixiDebayer = "bilinear" | "superpixel" | "none";
+
+/** A 2 x 2 Bayer pattern, named from the first pixel of the cell. */
+type FixiCfaPatternName = "RGGB" | "BGGR" | "GRBG" | "GBRG";
+
+/** The colour filter array of a raw colour frame (spec 10). */
+interface FixiCfa {
+  /** As written (BAYERPAT, XISF ColorFilterArray, or the override). */
+  pattern: FixiCfaPatternName;
+  /** Of the cell starting at the first stored pixel, offsets folded in. */
+  effective: FixiCfaPatternName;
+  xOffset: number;
+  yOffset: number;
+  /** ROWORDER as written; reported only, never applied. */
+  rowOrder: string | null;
+  source: "header" | "xisf" | "override";
+}
+
 interface FixiReadImageOptions extends FixiInitOptions {
   /**
    * "f32" (default): physical values, BLANK -> NaN, as JS9 receives them.
@@ -136,6 +159,15 @@ interface FixiReadImageOptions extends FixiInitOptions {
    * both axes, plane 0 of a cube). Not combined with region / stride.
    */
   thumbnail?: number;
+  /**
+   * Debayer a raw colour frame (one with a CFA) into three planes, R, G, B:
+   * `shape` becomes [w, h, 3] ("bilinear") or [w/2, h/2, 3] ("superpixel").
+   * Frames without CFA are read as usual. Needs "f32" / "f64" output; not
+   * combined with stride or thumbnail.
+   */
+  debayer?: FixiDebayer;
+  /** Use this pattern instead of the file's. */
+  cfaPattern?: FixiCfaPatternName;
 }
 
 interface FixiScaling {
@@ -165,6 +197,10 @@ interface FixiTypedImage {
   blankCount: number;
   warnings: FixiWarning[];
   compression?: FixiCompression;
+  /** Raw colour frame: its colour filter array, debayered or not. */
+  cfa?: FixiCfa;
+  /** "rgb" when debayered: `data` holds the R, G and B planes in turn. */
+  color?: "rgb";
 }
 
 /** A column of `Fixi.readTable`. */

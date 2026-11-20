@@ -138,9 +138,14 @@ namespace FixiRustAdapterHdu {
     return Object.assign({}, input);
   }
 
-  async function extractImage(cache: FixiCacheEntry, hduIndex: number, strict: boolean): Promise<FixiImageResult> {
+  async function extractImage(
+    cache: FixiCacheEntry,
+    hduIndex: number,
+    strict: boolean,
+    read?: FixiReadImageOptions
+  ): Promise<FixiImageResult> {
     await FixiWasmRuntime.init();
-    const extracted = FixiRustAdapterSource.getDocument(cache, strict).readImage(hduIndex);
+    const extracted = FixiRustAdapterSource.getDocument(cache, strict).readImage(hduIndex, read);
 
     let meta: any;
     try {
@@ -164,8 +169,36 @@ namespace FixiRustAdapterHdu {
       nanCount: Number(meta.nanCount) || 0,
       warnings: normalizeWarnings(meta.warnings),
       ...(meta.compression ? { compression: meta.compression } : {}),
-      ...(meta.compressedHeader ? { compressedHeader: normalizeHeader(meta.compressedHeader) } : {})
+      ...(meta.compressedHeader ? { compressedHeader: normalizeHeader(meta.compressedHeader) } : {}),
+      ...(meta.cfa ? { cfa: meta.cfa as FixiCfa } : {}),
+      ...(meta.color === "rgb" ? { color: "rgb" as const } : {})
     };
+  }
+
+  const DEBAYER_VALUES = ["bilinear", "superpixel", "none"];
+
+  /**
+   * How JS9 wants raw colour frames: the load's `debayer` option, else the
+   * adapter's (configureForJS9), else "bilinear". A pattern override the same
+   * way, through `cfaPattern`.
+   */
+  export function debayerRequest(request: any, adapterOptions: any): FixiReadImageOptions {
+    const pick = (key: string) =>
+      request && request[key] !== undefined && request[key] !== null && request[key] !== ""
+        ? request[key]
+        : adapterOptions && adapterOptions[key] !== undefined && adapterOptions[key] !== null
+          ? adapterOptions[key]
+          : undefined;
+    const debayer = String(pick("debayer") ?? "bilinear").toLowerCase();
+    if (DEBAYER_VALUES.indexOf(debayer) < 0) {
+      throw new Error(`unknown debayer method '${debayer}' (bilinear, superpixel, none)`);
+    }
+    const out: FixiReadImageOptions = { debayer: debayer as FixiDebayer };
+    const pattern = pick("cfaPattern");
+    if (pattern) {
+      out.cfaPattern = String(pattern).trim().toUpperCase() as FixiCfaPatternName;
+    }
+    return out;
   }
 
   // JSON has no NaN: the Rust side writes null for "no finite value".
@@ -230,6 +263,13 @@ namespace FixiRustAdapterHdu {
       x1: 1,
       y1: 1
     };
+    if (image.cfa) {
+      hdu.cfa = image.cfa;
+    }
+    if (image.color) {
+      // `image` holds the R, G and B planes in turn; axis[3] is 3.
+      hdu.color = image.color;
+    }
 
     if (options && options.extname) {
       fitsRef.extname = String(options.extname);
@@ -324,7 +364,8 @@ namespace FixiRustAdapterHdu {
       const table = FixiFitsTable.extractTableImage(document, hduIndex, request, adapter && adapter.options);
       hdu = buildJS9TableHdu(cache, parsed, table, request);
     } else {
-      const image = await extractImage(cache, hduIndex, strict);
+      const read = debayerRequest(request, adapter && adapter.options ? adapter.options : null);
+      const image = await extractImage(cache, hduIndex, strict, read);
       hdu = buildJS9Hdu(cache, image, request);
     }
 
@@ -470,6 +511,12 @@ namespace FixiRustAdapterHdu {
     }
     if (meta.compression) {
       result.compression = meta.compression;
+    }
+    if (meta.cfa) {
+      result.cfa = meta.cfa as FixiCfa;
+    }
+    if (meta.color === "rgb") {
+      result.color = "rgb";
     }
     return result;
   }

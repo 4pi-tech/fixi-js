@@ -734,6 +734,7 @@ pub(crate) fn decode(
         warnings,
         compression: Some(info.public()),
         compressed_header: Some(hdu.full_header()),
+        cfa: None,
     })
 }
 

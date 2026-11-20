@@ -409,6 +409,7 @@ pub(crate) fn decode_image_with<'b>(
         warnings,
         compression: None,
         compressed_header: None,
+        cfa: None,
     })
 }
 

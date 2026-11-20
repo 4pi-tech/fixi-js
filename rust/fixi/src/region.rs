@@ -255,11 +255,21 @@ pub(crate) fn update_header(header: &mut Header, sel: &Selection) {
     if sel.is_full() {
         return;
     }
-    let n = sel.shape.len();
+    let start: Vec<f64> = sel.start.iter().map(|&s| s as f64).collect();
+    update_wcs(header, &sel.count, &start, &sel.step);
+}
+
+/// [`update_header`] for any affine resampling: output pixel `i` (0-based)
+/// along axis `d` starts at input pixel `start[d] + i * step[d]`. A
+/// fractional start describes an average (a 2 x 2 superpixel has its centre
+/// half a pixel into the cell: start 0.5, step 2). Axes past `count` are left
+/// alone.
+pub(crate) fn update_wcs(header: &mut Header, count: &[usize], start: &[f64], step: &[usize]) {
+    let n = count.len();
     for d in 0..n {
-        header.insert(format!("NAXIS{}", d + 1), Value::Int(sel.count[d] as i64));
+        header.insert(format!("NAXIS{}", d + 1), Value::Int(count[d] as i64));
     }
-    let shift = |d: usize, p: f64| (p - sel.start[d] as f64 - 1.0) / sel.step[d] as f64 + 1.0;
+    let shift = |d: usize, p: f64| (p - start[d] - 1.0) / step[d] as f64 + 1.0;
     let number = |v: &Value| v.as_f64();
 
     let keys: Vec<String> = header.values().keys().cloned().collect();
@@ -283,12 +293,12 @@ pub(crate) fn update_header(header: &mut Header, sel: &Selection) {
             }
         } else if let Some((d, alt)) = axis_key(key, "CDELT") {
             pc_or_cdelt_alternates.insert(alt);
-            if d < n && sel.step[d] != 1 {
-                header.insert(key.clone(), Value::Float(value * sel.step[d] as f64));
+            if d < n && step[d] != 1 {
+                header.insert(key.clone(), Value::Float(value * step[d] as f64));
             }
         } else if let Some((_, j, _)) = cd_key(key) {
-            if j <= n && sel.step[j - 1] != 1 {
-                header.insert(key.clone(), Value::Float(value * sel.step[j - 1] as f64));
+            if j <= n && step[j - 1] != 1 {
+                header.insert(key.clone(), Value::Float(value * step[j - 1] as f64));
             }
         } else if let Some((_, _, alt)) = pc_key(key) {
             pc_or_cdelt_alternates.insert(alt);
@@ -298,22 +308,22 @@ pub(crate) fn update_header(header: &mut Header, sel: &Selection) {
     for alt in pc_or_cdelt_alternates.difference(&cd_alternates) {
         for d in 0..n {
             let key = format!("CDELT{}{}", d + 1, alt);
-            if sel.step[d] != 1 && header.get(&key).is_none() {
-                header.insert(key, Value::Float(sel.step[d] as f64));
+            if step[d] != 1 && header.get(&key).is_none() {
+                header.insert(key, Value::Float(step[d] as f64));
             }
         }
     }
     for d in 0..n {
-        if sel.start[d] == 0 && sel.step[d] == 1 {
+        if start[d] == 0.0 && step[d] == 1 {
             continue;
         }
         let ltv = format!("LTV{}", d + 1);
         let old = header.get(&ltv).and_then(number).unwrap_or(0.0);
         header.insert(ltv, Value::Float(shift(d, old)));
-        if sel.step[d] != 1 {
+        if step[d] != 1 {
             let ltm = format!("LTM{}_{}", d + 1, d + 1);
             let old = header.get(&ltm).and_then(number).unwrap_or(1.0);
-            header.insert(ltm, Value::Float(old / sel.step[d] as f64));
+            header.insert(ltm, Value::Float(old / step[d] as f64));
         }
     }
 }

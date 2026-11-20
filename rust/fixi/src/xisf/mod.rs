@@ -5,7 +5,8 @@ use quick_xml::Reader;
 
 use crate::compression;
 use crate::document::Format;
-use crate::error::Error;
+use crate::cfa::{Cfa, CfaPattern, CfaSource};
+use crate::error::{Error, Warning};
 use crate::hdu::{Hdu, HduKind};
 use crate::header::{Header, Value as HeaderValue};
 use crate::image::{Image, OutputType, PixelData, ReadOptions};
@@ -42,6 +43,9 @@ pub(crate) struct XisfImage {
     /// covers the on-disk (compressed if applicable) attachment / inline
     /// payload bytes.
     pub(crate) checksum: Option<XisfChecksum>,
+    /// `<ColorFilterArray pattern=… width=… height=…>`: (pattern, width,
+    /// height) as written.
+    pub(crate) cfa: Option<(String, usize, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +197,10 @@ fn parse_document(xml: &str) -> Result<(Vec<XisfImage>, BTreeMap<String, HeaderV
                     if let Some(image) = current.as_mut() {
                         ingest_fits_keyword(e, image)?;
                     }
+                } else if local == "ColorFilterArray" {
+                    if let Some(image) = current.as_mut() {
+                        image.cfa = Some(cfa_attrs(e));
+                    }
                 } else if local == "Data" && current.is_some() {
                     // <Data> inside <Image> (embedded form, or PixInsight's
                     // "Data" child). Read encoding attribute if present.
@@ -225,6 +233,10 @@ fn parse_document(xml: &str) -> Result<(Vec<XisfImage>, BTreeMap<String, HeaderV
                 } else if local == "FITSKeyword" {
                     if let Some(image) = current.as_mut() {
                         ingest_fits_keyword(e, image)?;
+                    }
+                } else if local == "ColorFilterArray" {
+                    if let Some(image) = current.as_mut() {
+                        image.cfa = Some(cfa_attrs(e));
                     }
                 } else if local == "Property" {
                     let prop = parse_property_attrs(e)?;
@@ -565,6 +577,7 @@ fn build_image_from_attrs(e: &quick_xml::events::BytesStart) -> Result<XisfImage
         inline_payload: None,
         properties: BTreeMap::new(),
         checksum,
+        cfa: None,
     })
 }
 
@@ -837,6 +850,8 @@ pub(crate) fn decode_image(
     update_header(&mut header, &selection);
     let header = header.values().clone();
 
+    let (cfa, cfa_warnings) = xisf_cfa(image, channels, logical_index);
+
     let mut cards = image.cards.clone();
     cards.insert(0, format!("{:<8}= {:>20}", "BITPIX", -32));
     cards.insert(0, format!("{:<8}= {:>20}", "SIMPLE", "T"));
@@ -858,9 +873,10 @@ pub(crate) fn decode_image(
         nan_count,
         header: Header::new(header, cards),
         properties: merged_properties(parsed, image),
-        warnings: Vec::new(),
+        warnings: cfa_warnings,
         compression: None,
         compressed_header: None,
+        cfa,
     })
 }
 
@@ -999,7 +1015,7 @@ fn merged_properties(parsed: &ParsedXisf, image: &XisfImage) -> BTreeMap<String,
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// `"\"KEY\":value"` as the WASM meta JSON would contain it: checks the
@@ -1532,5 +1548,45 @@ mod tests {
         assert!(meta_has(&decoded, "\"CRVAL2\":-30.5"));
         assert!(meta_has(&decoded, "\"CRPIX1\":1"));
         assert!(meta_has(&decoded, "\"EQUINOX\":2000"));
+    }
+}
+
+/// (pattern, width, height) of a `<ColorFilterArray>` element.
+fn cfa_attrs(e: &quick_xml::events::BytesStart<'_>) -> (String, usize, usize) {
+    let (mut pattern, mut width, mut height) = (String::new(), 0, 0);
+    for attr in e.attributes().flatten() {
+        let Ok(value) = attr.unescape_value() else { continue };
+        match attr.key.as_ref() {
+            b"pattern" => pattern = value.trim().to_string(),
+            b"width" => width = value.trim().parse().unwrap_or(0),
+            b"height" => height = value.trim().parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    (pattern, width, height)
+}
+
+/// The CFA of a single-channel XISF image, from its `<ColorFilterArray>`
+/// element (a `BAYERPAT` FITSKeyword is picked up later, like in FITS).
+fn xisf_cfa(image: &XisfImage, channels: usize, index: usize) -> (Option<Cfa>, Vec<Warning>) {
+    let Some((pattern, width, height)) = &image.cfa else {
+        return (None, Vec::new());
+    };
+    let warn = |code: &'static str, why: String| (None, vec![Warning::new(code, Some(index), why)]);
+    if channels != 1 {
+        return warn("cfa-ignored", format!("image {}: ColorFilterArray on a {}-channel image, ignored", index, channels));
+    }
+    match pattern.parse::<CfaPattern>() {
+        Ok(p) if *width == 2 && *height == 2 => (
+            Some(Cfa { pattern: p, x_offset: 0, y_offset: 0, row_order: None, source: CfaSource::Xisf }),
+            Vec::new(),
+        ),
+        _ => warn(
+            "cfa-unsupported",
+            format!(
+                "image {}: ColorFilterArray '{}' ({} x {}) is not a 2 x 2 RGB Bayer pattern, not debayered",
+                index, pattern, width, height
+            ),
+        ),
     }
 }

@@ -1,6 +1,6 @@
 # fixi-js — improvement specifications
 
-Nine specifications, derived from a comparison with the `fitsio` crate
+Specifications 1 to 9 are derived from a comparison with the `fitsio` crate
 (Rust wrapper around NASA's cfitsio). `fitsio` cannot target the browser
 (C dependency), so it is not a replacement; it is used here as a
 functional reference and, natively, as a test oracle.
@@ -16,6 +16,7 @@ functional reference and, natively, as a test oracle.
 | 7 | `07-partial-reads.md` | Sections, rows, cube planes, without decoding the whole HDU | Medium |
 | 8 | `08-fits-writing.md` | Write FITS (image HDUs, headers) | Low (needed later for OASP recipes) |
 | 9 | `09-decode-loop-performance.md` | Hoist per-pixel dispatch out of decode loops | Low |
+| 10 | `10-bayer-debayering.md` | Detect Bayer (CFA) frames, debayer to RGB (bilinear, superpixel) | Medium |
 
 ## Recommended execution order
 
