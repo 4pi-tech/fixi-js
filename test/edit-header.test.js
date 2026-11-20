@@ -64,6 +64,18 @@ async function run() {
   await assert.rejects(fzDoc.editHeader(1, [...fzEdits, { keyword: "ZCMPTYPE", value: "GZIP_1" }]), /ZCMPTYPE/);
   fzDoc.close();
 
+  // XISF (phase 3): the image's FITS keywords edited in the XML, the blocks untouched.
+  const xisf = fs.readFileSync(path.join(__dirname, "data", "xisf", "MasterDark480s2x2.xisf"));
+  const xDoc = await Fixi.open(asBlob(xisf), { baseURL: distDir });
+  const xCards = await xDoc.editableCards(0);
+  const xSame = xCards.map((c) => ({ keyword: c.keyword, value: c.value, valueType: c.valueType, comment: c.comment, original: c.position }));
+  assert.deepEqual(await bytesOf(Fixi.editedBlob(asBlob(xisf), await xDoc.editHeader(0, xSame))), new Uint8Array(xisf), "XISF unchanged");
+  const xEdits = [...xSame, { keyword: "OBSERVER", value: "fixi", valueType: "string" }];
+  const xEdited = await bytesOf(Fixi.editedBlob(asBlob(xisf), await xDoc.editHeader(0, xEdits)));
+  assert.equal(xEdited.length, xisf.length, "fits before the first block");
+  assert.ok((await Fixi.getHeader(xEdited, 0, { baseURL: distDir })).some((c) => c.keyword === "OBSERVER" && c.value === "fixi"));
+  xDoc.close();
+
   // Refused: a locked keyword.
   const small = asBlob(fs.readFileSync(path.join(__dirname, "data", "fits", "M31.fits")));
   const doc = await Fixi.open(small, { baseURL: distDir });

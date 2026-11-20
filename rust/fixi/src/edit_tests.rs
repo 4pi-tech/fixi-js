@@ -341,10 +341,119 @@ fn zhecksum_is_kept_while_nothing_changes_and_dropped_after_an_edit() {
     assert_eq!(back.read_image(1, &ReadOptions::default()).unwrap().data.as_bytes(), d.read_image(1, &ReadOptions::default()).unwrap().data.as_bytes());
 }
 
+// ── XISF (phase 3) ───────────────────────────────────────────────────────────
+
+fn xisf_xml(bytes: &[u8]) -> String {
+    let n = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    String::from_utf8(bytes[16..16 + n].to_vec()).unwrap()
+}
+
 #[test]
-fn xisf_headers_are_not_editable_yet() {
-    let d = doc(&fixture("xisf/MasterDark480s2x2.xisf"));
-    assert!(matches!(d.editable_cards(0), Err(Error::Unsupported { .. })));
+fn xisf_unchanged_comes_back_identical() {
+    let bytes = fixture("xisf/MasterDark480s2x2.xisf");
+    let d = doc(&bytes);
+    let cards = d.editable_cards(0).unwrap();
+    assert!(cards.len() > 150, "{}", cards.len());
+    assert!(cards.iter().all(|c| !["BITPIX", "NAXIS", "NAXIS1"].contains(&c.keyword.as_str())));
+    let (out, warnings) = edit(&bytes, 0, &same(&cards), &HeaderEditOptions::default()).unwrap();
+    assert!(out == bytes);
+    assert!(warnings.is_empty());
+}
+
+#[test]
+fn an_xisf_edit_that_fits_moves_no_data() {
+    let bytes = fixture("xisf/MasterDark480s2x2.xisf");
+    let d = doc(&bytes);
+    let cards = d.editable_cards(0).unwrap();
+    let mut edits = same(&cards);
+    let at = cards.iter().position(|c| c.keyword == "IMAGETYP").unwrap();
+    edits[at].value = Some(Value::String("Master Dark".into()));
+    edits.push(CardEdit { keyword: "OBSERVER".into(), value: Some(Value::String("O'Brien & co <test>".into())), comment: Some("escaped \"properly\"".into()), original: None });
+    edits.push(CardEdit { keyword: "HISTORY".into(), value: None, comment: Some("edited by fixi".into()), original: None });
+    edits.remove(0);
+    let (out, warnings) = edit(&bytes, 0, &edits, &HeaderEditOptions::default()).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(out.len(), bytes.len(), "the blocks stay where they were");
+    assert_eq!(&out[24576..], &bytes[24576..]);
+
+    let back = doc(&out);
+    let header = back.header(0).unwrap();
+    assert_eq!(header.get_str("IMAGETYP"), Some("Master Dark"));
+    assert_eq!(header.get_str("OBSERVER"), Some("O'Brien & co <test>"));
+    assert!(header.get(&cards[0].keyword).is_none() || cards[0].keyword == "HISTORY");
+    let again = back.editable_cards(0).unwrap();
+    assert_eq!(again.iter().find(|c| c.keyword == "OBSERVER").unwrap().comment.as_deref(), Some("escaped \"properly\""));
+    assert_eq!(back.read_image(0, &ReadOptions::default()).unwrap().data, d.read_image(0, &ReadOptions::default()).unwrap().data);
+    // Untouched keywords keep their exact text.
+    let xml = xisf_xml(&out);
+    assert!(xml.contains(r#"<FITSKeyword name="XPIXSZ" value="18" comment="Pixel size including binning, X-axis (um)"/>"#));
+}
+
+#[test]
+fn a_growing_xisf_header_moves_every_block_by_whole_alignment_steps() {
+    let bytes = fixture("xisf/MasterDark480s2x2.xisf");
+    let d = doc(&bytes);
+    let mut edits = same(&d.editable_cards(0).unwrap());
+    for i in 0..60 {
+        edits.push(CardEdit { keyword: format!("NOTE{i}"), value: Some(Value::String("x".repeat(40))), comment: Some("a long comment to take room".into()), original: None });
+    }
+    let (out, warnings) = edit(&bytes, 0, &edits, &HeaderEditOptions::default()).unwrap();
+    assert_eq!(warnings.iter().map(|w| w.code).collect::<Vec<_>>(), ["xisf_blocks_moved"]);
+    let delta = out.len() - bytes.len();
+    assert!(delta > 0 && delta % 4096 == 0, "{delta}");
+    assert!(xisf_xml(&out).contains(&format!("attachment:{}:16777216", 24576 + delta)));
+    assert!(xisf_xml(&out).contains(&format!("attachment:{}:160000", 16801792 + delta)));
+    assert_eq!(&out[24576 + delta..], &bytes[24576..]);
+    let back = doc(&out);
+    assert_eq!(back.header(0).unwrap().get_str("NOTE59"), Some(&*"x".repeat(40)));
+    assert_eq!(back.read_image(0, &ReadOptions::default()).unwrap().data, d.read_image(0, &ReadOptions::default()).unwrap().data);
+}
+
+#[test]
+fn xisf_locked_keywords_are_refused_and_other_images_untouched() {
+    use crate::xisf::tests::{build_xisf, ImageSpec};
+    let a: Vec<u8> = (0u16..16).flat_map(|v| v.to_le_bytes()).collect();
+    let b: Vec<u8> = (100u16..116).flat_map(|v| v.to_le_bytes()).collect();
+    let mut first = ImageSpec::gray("4:4:1", "UInt16", &a);
+    first.fits_keywords = &[("OBJECT", "'FIRST'", "first image"), ("NAXIS", "2", "")];
+    let mut second = ImageSpec::gray("4:4:1", "UInt16", &b);
+    second.fits_keywords = &[("OBJECT", "'SECOND'", "")];
+    let bytes = build_xisf(&[first, second]);
+    let d = doc(&bytes);
+
+    let cards = d.editable_cards(1).unwrap();
+    assert_eq!(cards.iter().map(|c| c.keyword.as_str()).collect::<Vec<_>>(), ["OBJECT"]);
+    let mut edits = same(&cards);
+    edits[0].value = Some(Value::String("SECOND, edited".into()));
+    let (out, _) = edit(&bytes, 1, &edits, &HeaderEditOptions::default()).unwrap();
+    let back = doc(&out);
+    assert_eq!(back.header(1).unwrap().get_str("OBJECT"), Some("SECOND, edited"));
+    assert_eq!(back.header(0).unwrap().get_str("OBJECT"), Some("FIRST"));
+    assert_eq!(back.read_image(1, &ReadOptions::default()).unwrap().data, d.read_image(1, &ReadOptions::default()).unwrap().data);
+    assert_eq!(back.read_image(0, &ReadOptions::default()).unwrap().data, d.read_image(0, &ReadOptions::default()).unwrap().data);
+
+    // NAXIS is locked: not listed, kept, and refused when sent.
+    let first_cards = d.editable_cards(0).unwrap();
+    assert_eq!(first_cards.len(), 1);
+    let mut bad = same(&first_cards);
+    bad.push(CardEdit { keyword: "NAXIS".into(), value: Some(Value::Int(3)), comment: None, original: None });
+    assert!(d.edit_header(0, &bad, &HeaderEditOptions::default()).is_err());
+    let kept = edit(&bytes, 0, &same(&first_cards), &HeaderEditOptions::default()).unwrap().0;
+    assert!(kept == bytes);
+}
+
+#[test]
+fn an_xisf_image_without_keywords_gets_them() {
+    use crate::xisf::tests::{build_xisf, ImageSpec};
+    let raw: Vec<u8> = (0u16..4).flat_map(|v| v.to_le_bytes()).collect();
+    let bytes = build_xisf(&[ImageSpec::gray("2:2:1", "UInt16", &raw)]);
+    let d = doc(&bytes);
+    assert!(d.editable_cards(0).unwrap().is_empty());
+    let edits = [CardEdit { keyword: "OBJECT".into(), value: Some(Value::String("NEW".into())), comment: None, original: None }];
+    let (out, _) = edit(&bytes, 0, &edits, &HeaderEditOptions::default()).unwrap();
+    let back = doc(&out);
+    assert_eq!(back.header(0).unwrap().get_str("OBJECT"), Some("NEW"));
+    assert_eq!(back.read_image(0, &ReadOptions::default()).unwrap().data, d.read_image(0, &ReadOptions::default()).unwrap().data);
 }
 
 #[test]

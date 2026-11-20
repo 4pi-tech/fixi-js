@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.23.0
+
+Editing XISF headers (spec 11, phase 3): the FITS keywords of an image.
+
+- `editable_cards` / `edit_header` on an XISF document work on the image
+  holding the logical HDU (all its channels): its `<FITSKeyword>` elements,
+  in order, the structural FITS keywords (and checksums) kept and locked.
+- The XML is edited in place: only the image's keyword elements change;
+  properties, other images, colour filter arrays and whitespace stay as
+  written, untouched keywords keep their exact text, and an unchanged edit
+  gives back the same file (checked on the PixInsight fixture and a 184 MB
+  PixInsight RGB file). New values are written in FITS form (strings
+  quoted, `''` escaped), attributes XML-escaped; an image without keywords
+  gets them (a self-closing `<Image/>` is opened).
+- Data blocks are never read. When the new XML fits before the first
+  block, nothing moves (the usual case: the file keeps its length); else
+  every attachment moves by whole steps of the file's
+  `XISF:BlockAlignmentSize` (4096 by default) and every
+  `location="attachment:…"` is rewritten (warning `xisf_blocks_moved`).
+- Fix: XISF keyword string values had their `''` escapes kept (`O''Brien`);
+  they are unescaped as in FITS headers.
+
 ## 0.22.0
 
 Editing the header of a tile-compressed image (spec 11, phase 2).

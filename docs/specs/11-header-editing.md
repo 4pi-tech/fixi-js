@@ -139,7 +139,8 @@ image keyword is stored under its own name, the structural ones as
 `Z*` equivalents, which stay locked), then the same rules apply to the
 table HDU. The heap and data are untouched.
 
-Phase 3, XISF: the header is an XML document, followed by attached data
+Phase 3, XISF (done in 0.23.0, as described below; the blocks move only when
+the new XML no longer fits before the first one): the header is an XML document, followed by attached data
 blocks at absolute offsets (`location="attachment:offset:size"`). An edit
 rewrites the `FITSKeyword` elements of the image, rebuilds the XML, and
 moves every attachment by the change in header length rounded up to the

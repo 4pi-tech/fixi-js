@@ -719,7 +719,7 @@ fn format_card(keyword: &str, value: &Value, comment: Option<&str>, hierarch: bo
 }
 
 /// Shortest text that reads back as the same `f64`, with a `.` or `E`.
-fn format_real(v: f64) -> String {
+pub(crate) fn format_real(v: f64) -> String {
     if !v.is_finite() {
         return format!("{}", v).to_ascii_uppercase();
     }

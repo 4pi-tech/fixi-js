@@ -464,6 +464,10 @@ impl Document {
     /// locked ones (what the data's layout and meaning depend on) and the
     /// checksums. Uncompressed FITS HDUs only, in this phase.
     pub fn editable_cards(&self, index: usize) -> Result<Vec<EditableCard>, Error> {
+        #[cfg(feature = "xisf")]
+        if let (Parsed::Xisf(parsed), Storage::Memory(bytes)) = (&self.parsed, &self.storage) {
+            return xisf::edit::editable_cards(bytes, parsed, index);
+        }
         let hdu = self.editable_hdu(index)?;
         Ok(edit::editable(&hdu.records, hdu.tiled.is_some()))
     }
@@ -481,6 +485,12 @@ impl Document {
     /// before the header and from the data on are ranges of this one, never
     /// copied (spec 11).
     pub fn edit_header(&self, index: usize, cards: &[CardEdit], options: &HeaderEditOptions) -> Result<HeaderEditResult, Error> {
+        // XISF (phase 3): the image's FITSKeyword elements; no checksums to keep.
+        #[cfg(feature = "xisf")]
+        if let (Parsed::Xisf(parsed), Storage::Memory(bytes)) = (&self.parsed, &self.storage) {
+            let _ = options;
+            return xisf::edit::edit_header(bytes, parsed, index, cards);
+        }
         let hdu = self.editable_hdu(index)?;
         let header_len = (hdu.cards.len() * crate::FITS_CARD_SIZE).div_ceil(crate::FITS_BLOCK_SIZE) * crate::FITS_BLOCK_SIZE;
         let header_start = hdu.data_offset - header_len;

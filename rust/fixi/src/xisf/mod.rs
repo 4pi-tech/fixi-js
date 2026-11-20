@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+pub(crate) mod edit;
+
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
@@ -650,6 +652,10 @@ fn parse_fits_value(raw: &str) -> HeaderValue {
     let normalized = raw.replace('D', "E").replace('d', "E");
     if let Ok(v) = normalized.parse::<f64>() {
         return HeaderValue::Float(v);
+    }
+    // A FITS string: quotes removed, '' unescaped (as in a FITS header).
+    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+        return HeaderValue::String(raw[1..raw.len() - 1].replace("''", "'"));
     }
     let trimmed = raw.trim_matches('\'').to_string();
     HeaderValue::String(trimmed)
