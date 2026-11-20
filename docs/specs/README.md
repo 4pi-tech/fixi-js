@@ -17,6 +17,7 @@ functional reference and, natively, as a test oracle.
 | 8 | `08-fits-writing.md` | Write FITS (image HDUs, headers) | Low (needed later for OASP recipes) |
 | 9 | `09-decode-loop-performance.md` | Hoist per-pixel dispatch out of decode loops | Low |
 | 10 | `10-bayer-debayering.md` | Detect Bayer (CFA) frames, debayer to RGB (bilinear, superpixel) | Medium |
+| 11 | `11-header-editing.md` | Edit an HDU's header in place, data untouched (FITS, then .fz, then XISF) | Medium |
 
 ## Recommended execution order
 
