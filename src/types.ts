@@ -271,6 +271,44 @@ interface FixiWriteOptions extends FixiInitOptions {
 }
 
 /** One card of `Fixi.getHeader`. */
+/** A card a user may edit (spec 11): `Fixi.open(...).editableCards(hdu)`. */
+interface FixiEditableCard extends FixiHeaderCard {
+  /** What `FixiCardEdit.original` refers to. */
+  position: number;
+  /** The card's line(s) in the file. */
+  raw: string[];
+}
+
+/**
+ * One card of the header asked for: the full, ordered list of editable cards
+ * goes to `editHeader`. `value: null` without `valueType` is a commentary
+ * card (`HISTORY`, `COMMENT`, blank); `valueType` gives the FITS type (else
+ * the JSON type decides: a whole number becomes an integer).
+ */
+interface FixiCardEdit {
+  keyword: string;
+  value: boolean | number | string | [number, number] | null;
+  valueType?: FixiHeaderCard["valueType"];
+  comment?: string | null;
+  /** The editable card it comes from; unchanged, it keeps its line(s) byte for byte. */
+  original?: number | null;
+}
+
+interface FixiHeaderEditOptions {
+  /** "keep" (default: recomputed when the HDU had them), "always", "remove". */
+  checksum?: "keep" | "always" | "remove";
+}
+
+/** The edited file: concatenate the parts (`Fixi.editedBlob` does). */
+interface FixiHeaderEdit {
+  /** The new header (Uint8Array) and byte ranges of the original file. */
+  parts: Array<Uint8Array | { start: number; end: number }>;
+  length: number;
+  /** The new header's cards. */
+  cards: FixiHeaderCard[];
+  warnings: FixiWarning[];
+}
+
 interface FixiHeaderCard {
   /** `NAXIS1`, `ESO DET CHIP NAME` (HIERARCH), `HISTORY`, `""` for a blank keyword. */
   keyword: string;

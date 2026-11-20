@@ -419,3 +419,35 @@ fn combine_rgb_option() {
     assert_eq!(read_with(doc, r#"{"combineRgb":"yes"}"#).unwrap_err()["code"], "invalid_argument");
     fixi_doc_close(doc);
 }
+
+#[test]
+fn editable_cards_and_edit_header() {
+    let (doc, _) = open(&small_fits(&["OBJECT  = 'M27     '           / target", "BZERO   =                32768"], &[1, 2]), true);
+    let cards = take_buf(crate::edits::fixi_doc_editable_cards(doc, 0, std::ptr::null_mut()));
+    assert_eq!(cards["cards"][0]["keyword"], "OBJECT");
+    assert_eq!(cards["cards"][0]["position"], 0);
+    assert_eq!(cards["cards"].as_array().unwrap().len(), 1, "BZERO is locked");
+
+    let edit = |json: &str| {
+        let mut err = 0u32;
+        let blob = crate::edits::fixi_doc_edit_header(doc, 0, json.as_ptr(), json.len(), &mut err);
+        if blob > 0 { Ok(blob) } else { Err(take_buf(err as i32)) }
+    };
+    let blob = edit(r#"{"cards":[{"keyword":"OBJECT","value":"M31","valueType":"string","comment":"target","original":0},
+                                 {"keyword":"EXPTIME","value":60,"valueType":"real"},
+                                 {"keyword":"HISTORY","value":null,"comment":"edited"}]}"#).unwrap();
+    let meta = take_buf(fixi_blob_meta(blob));
+    assert_eq!(meta["parts"][0], json!({"header": true}));
+    assert_eq!(meta["parts"][1]["start"], 2880);
+    assert_eq!(meta["length"], 5760);
+    assert_eq!(fixi_blob_data_bytes(blob), 2880);
+    let keys: Vec<&str> = meta["cards"].as_array().unwrap().iter().map(|c| c["keyword"].as_str().unwrap()).collect();
+    assert!(keys.ends_with(&["OBJECT", "BZERO", "EXPTIME", "HISTORY"]), "{keys:?}");
+    assert_eq!(fixi_blob_free(blob), 0);
+
+    for bad in [r#"{"cards":[{"keyword":"BITPIX","value":8}]}"#, r#"{"cards":"x"}"#, r#"{"cards":[],"checksum":"maybe"}"#,
+                r#"{"cards":[{"keyword":"N","value":"x","valueType":"integer"}]}"#] {
+        assert_eq!(edit(bad).unwrap_err()["code"], "invalid_argument", "{bad}");
+    }
+    fixi_doc_close(doc);
+}

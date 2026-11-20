@@ -15,6 +15,7 @@ pub mod analysis;
 mod compression;
 pub mod cfa;
 mod document;
+pub mod edit;
 mod error;
 mod fits;
 mod hdu;
@@ -33,6 +34,9 @@ pub use analysis::{
     star_metrics, star_metrics_f64, zscale, zscale_f64, StarMetrics, StarMetricsOptions, ZscaleOptions, ZscaleResult,
 };
 pub use cfa::{Cfa, CfaPattern, CfaSource, Channel, Debayer};
+pub use edit::{
+    is_locked_keyword, is_managed_keyword, CardEdit, ChecksumPolicy, EditableCard, HeaderEditOptions, HeaderEditResult, Part,
+};
 pub use document::{is_xisf, Compliance, Document, Format, ParseOptions};
 pub use error::{Error, Warning};
 pub use hdu::{Compression, Hdu, HduKind};
@@ -71,3 +75,5 @@ mod source_tests;
 mod cfa_tests;
 #[cfg(test)]
 mod color_tests;
+#[cfg(test)]
+mod edit_tests;

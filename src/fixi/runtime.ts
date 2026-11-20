@@ -127,6 +127,15 @@ namespace FixiRuntime {
      * Returns the file's bytes; warnings go to `options.warnings` if it is
      * an array.
      */
+    /**
+     * The edited file as a Blob: the new header and slices of `original`
+     * (the File / Blob the document was opened from), nothing copied.
+     */
+    Fixi.editedBlob = function editedBlob(original: Blob, edit: FixiHeaderEdit, type?: string): Blob {
+      const parts: BlobPart[] = edit.parts.map((p: any) => (p instanceof Uint8Array ? (p as BlobPart) : original.slice(p.start, p.end)));
+      return new Blob(parts, { type: type || original.type || 'application/fits' });
+    };
+
     Fixi.writeFITS = function writeFITS(hdus: FixiWriteHdu[], options?: FixiWriteOptions): Promise<Uint8Array> {
       return FixiWasmRuntime.init(options).then(() => {
         if (!Array.isArray(hdus) || hdus.length === 0) {

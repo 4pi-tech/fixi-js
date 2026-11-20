@@ -64,6 +64,8 @@ namespace FixiWasmRuntime {
     ): number;
     fixi_doc_read_table(doc: number, index: number, errOut: number): number;
     fixi_doc_header(doc: number, index: number, errOut: number): number;
+    fixi_doc_editable_cards(doc: number, index: number, errOut: number): number;
+    fixi_doc_edit_header(doc: number, index: number, ptr: number, len: number, errOut: number): number;
     fixi_doc_read_column(doc: number, index: number, optsPtr: number, optsLen: number, errOut: number): number;
     fixi_doc_bin_table(doc: number, index: number, optsPtr: number, optsLen: number, errOut: number): number;
     fixi_blob_meta(blob: number): number;
@@ -719,6 +721,19 @@ namespace FixiWasmRuntime {
     }
 
     /** Bins the events of table HDU `index` for JS9 (request + defaults). */
+    /** The cards of HDU `index` a user may edit (spec 11), JSON. */
+    editableCardsJson(index: number): string {
+      const buf = check(currentExports().fixi_doc_editable_cards(this.live(), index, errOut()), "unknown header error");
+      return takeBuffer(buf);
+    }
+
+    /** HDU `index` with its header rebuilt: the parts (meta) and the new header (bytes). */
+    editHeader(index: number, request: any): { meta: any; bytes: Uint8Array } {
+      const exports = currentExports();
+      const live = this.live();
+      return takeBlob(withJson(request, (ptr, len) => exports.fixi_doc_edit_header(live, index, ptr, len, errOut())));
+    }
+
     binTable(index: number, request: any): { meta: any; image: Int32Array } {
       const exports = currentExports();
       const live = this.live();

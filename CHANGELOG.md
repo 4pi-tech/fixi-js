@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.21.0
+
+Editing headers in place (spec 11, phase 1: uncompressed FITS, images and
+tables).
+
+- `Document::editable_cards(index)`: the cards a user may edit, each with
+  its position and original line(s). Left out: the locked cards, what the
+  data's layout and meaning depend on (`SIMPLE`, `XTENSION`, `BITPIX`,
+  `NAXIS`/`NAXISn`, `EXTEND`, `PCOUNT`, `GCOUNT`, `GROUPS`, `BZERO`,
+  `BSCALE`, `BLANK`, `TFIELDS`, `THEAP`, `TFORMn`, `TBCOLn`, `TSCALn`,
+  `TZEROn`, `TNULLn`, `TDIMn`), and `CHECKSUM` / `DATASUM`.
+- `Document::edit_header(index, cards, options)`: the full, ordered list of
+  editable cards wanted in, the file out as `Part`s, the new header bytes
+  and byte ranges of the original, so the data is never read nor copied.
+  - Unchanged cards keep their line(s) byte for byte. Nothing changed gives
+    the same file: checked on every FITS fixture.
+  - Locked cards keep their places, a locked card further down staying
+    next to the editable card it followed.
+  - New cards in fixed format, `HIERARCH` and `CONTINUE` as needed; long
+    commentary split over cards (warning `commentary_split`).
+  - Locked / managed keywords, invalid keywords, non-finite or non-ASCII
+    values refused, naming the HDU and the keyword.
+  - A header growing or shrinking across a block boundary moves what
+    follows by whole blocks.
+  - Checksums: `Keep` (default) writes the checksum cards the HDU had, in
+    their places, recomputed from `DATASUM` (the data is summed only for a
+    `CHECKSUM` without `DATASUM`); `Always`, `Remove`. A checksum already
+    wrong before the edit is reported (`checksum_was_invalid`).
+  - In-memory and lazy documents alike. Tile-compressed images and XISF:
+    `Error::Unsupported` (phases 2 and 3).
+- WASM: `fixi_doc_editable_cards`, `fixi_doc_edit_header` (a blob: the
+  parts in its metadata, the header in its data).
+- TypeScript: `Fixi.open(source).editableCards(hdu)`,
+  `.editHeader(hdu, cards, { checksum })` and `Fixi.editedBlob(original,
+  edit)`: a `Blob` of the new header and slices of the original (a 50 MB
+  frame is edited with under 10 MB allocated).
+
 ## 0.20.0
 
 RGB XISF images as one colour image. An XISF image with `colorSpace="RGB"`

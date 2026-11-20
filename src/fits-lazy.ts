@@ -133,6 +133,29 @@ namespace FixiLazy {
       return this.run((doc) => FixiRustAdapterHdu.columnFrom(doc, hduIndex, column, options || {}));
     }
 
+    /** The cards of an HDU a user may edit (spec 11; uncompressed FITS). */
+    editableCards(hduIndex: number): Promise<FixiEditableCard[]> {
+      return this.run((doc) => JSON.parse(doc.editableCardsJson(Number(hduIndex || 0))).cards);
+    }
+
+    /**
+     * The file with HDU `hduIndex`'s header rebuilt from `cards` (the full,
+     * ordered list of editable cards wanted). Nothing of the data is read or
+     * copied (unless a checksum must be computed without a DATASUM).
+     */
+    editHeader(hduIndex: number, cards: FixiCardEdit[], options?: FixiHeaderEditOptions): Promise<FixiHeaderEdit> {
+      return this.run((doc) => {
+        const { meta, bytes } = doc.editHeader(Number(hduIndex || 0), { cards, checksum: options?.checksum });
+        const header = bytes.slice();
+        return {
+          parts: (meta.parts as any[]).map((p) => (p.header ? header : { start: Number(p.start), end: Number(p.end) })),
+          length: Number(meta.length),
+          cards: meta.cards,
+          warnings: meta.warnings || []
+        };
+      });
+    }
+
     /** Frees the document's WASM memory. */
     close(): void {
       this.document.close();

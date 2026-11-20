@@ -1,0 +1,301 @@
+//! Header editing (spec 11, phase 1): the file comes back as parts, the data
+//! untouched, untouched cards byte for byte, checksums kept valid.
+
+use crate::header::Card;
+use crate::{
+    CardEdit, ChecksumPolicy, Document, EditableCard, Error, FitsWriter, Header, HeaderEditOptions, Part, ParseOptions,
+    PixelData, ReadOptions, Value, WriteImageOptions,
+};
+
+/// A FITS file from header lines (END and padding added) and data bytes.
+fn fits(cards: &[&str], data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = cards.iter().flat_map(|c| format!("{:<80}", c).into_bytes()).collect();
+    out.extend_from_slice(format!("{:<80}", "END").as_bytes());
+    out.resize(out.len().div_ceil(2880) * 2880, b' ');
+    out.extend_from_slice(data);
+    out.resize(out.len().div_ceil(2880) * 2880, 0);
+    out
+}
+
+const PLAIN: &[&str] = &[
+    "SIMPLE  =                    T / conforms",
+    "BITPIX  =                   16",
+    "NAXIS   =                    2",
+    "NAXIS1  =                    4",
+    "NAXIS2  =                    2",
+    "OBJECT  = 'M27     '           / target name",
+    "EXPTIME =          1.50000E+01 / seconds, as written",
+    "BZERO   =                32768",
+    "BSCALE  =                    1",
+    "HISTORY taken at the observatory",
+    "FILTER  = 'L       '",
+];
+
+fn data() -> Vec<u8> {
+    (0u16..8).flat_map(|v| ((v * 1000) as i16).to_be_bytes()).collect()
+}
+
+fn doc(bytes: &[u8]) -> Document {
+    Document::from_bytes(bytes.to_vec(), &ParseOptions::default()).expect("parse")
+}
+
+/// The parts, put together against the original.
+fn assemble(original: &[u8], parts: &[Part]) -> Vec<u8> {
+    parts
+        .iter()
+        .flat_map(|p| match p {
+            Part::Bytes(b) => b.clone(),
+            Part::Source { start, end } => original[*start as usize..*end as usize].to_vec(),
+        })
+        .collect()
+}
+
+/// Every editable card, unchanged, in order.
+fn same(cards: &[EditableCard]) -> Vec<CardEdit> {
+    cards
+        .iter()
+        .map(|c| CardEdit { keyword: c.keyword.clone(), value: c.value.clone(), comment: c.comment.clone(), original: Some(c.position) })
+        .collect()
+}
+
+fn edit(bytes: &[u8], index: usize, edits: &[CardEdit], options: &HeaderEditOptions) -> Result<(Vec<u8>, Vec<crate::Warning>), Error> {
+    let d = doc(bytes);
+    let result = d.edit_header(index, edits, options)?;
+    let out = assemble(bytes, &result.parts);
+    assert_eq!(out.len() as u64, result.length);
+    Ok((out, result.warnings))
+}
+
+#[test]
+fn the_editable_cards_leave_the_structure_out() {
+    let cards = doc(&fits(PLAIN, &data())).editable_cards(0).unwrap();
+    let keys: Vec<&str> = cards.iter().map(|c| c.keyword.as_str()).collect();
+    assert_eq!(keys, ["OBJECT", "EXPTIME", "HISTORY", "FILTER"]);
+    assert_eq!(cards[0].value, Some(Value::String("M27".into())));
+    assert_eq!(cards[0].comment.as_deref(), Some("target name"));
+    assert_eq!(cards.iter().map(|c| c.position).collect::<Vec<_>>(), [0, 1, 2, 3]);
+}
+
+#[test]
+fn nothing_changed_gives_the_same_file_byte_for_byte() {
+    let bytes = fits(PLAIN, &data());
+    let edits = same(&doc(&bytes).editable_cards(0).unwrap());
+    let (out, warnings) = edit(&bytes, 0, &edits, &HeaderEditOptions::default()).unwrap();
+    assert_eq!(out, bytes, "BZERO / BSCALE stay where they were, 1.50000E+01 as written");
+    assert!(warnings.is_empty());
+}
+
+#[test]
+fn changed_added_removed_and_reordered_cards() {
+    let bytes = fits(PLAIN, &data());
+    let cards = doc(&bytes).editable_cards(0).unwrap();
+    let mut edits = same(&cards);
+    edits[0].value = Some(Value::String("M31".into())); // OBJECT
+    edits.remove(3); // FILTER
+    edits.swap(1, 2); // HISTORY before EXPTIME
+    edits.push(CardEdit { keyword: "OBSERVER".into(), value: Some(Value::String("me".into())), comment: Some("who".into()), original: None });
+    edits.push(CardEdit { keyword: "AIRMASS".into(), value: Some(Value::Float(1.25)), comment: None, original: None });
+    let (out, _) = edit(&bytes, 0, &edits, &HeaderEditOptions::default()).unwrap();
+
+    let back = doc(&out);
+    let header = back.header(0).unwrap();
+    assert_eq!(header.get_str("OBJECT"), Some("M31"));
+    assert_eq!(header.get_str("OBSERVER"), Some("me"));
+    assert_eq!(header.get_f64("AIRMASS"), Some(1.25));
+    assert!(header.get("FILTER").is_none());
+    let order: Vec<&str> = header.iter().map(|c| c.keyword.as_str()).collect();
+    // A locked card stays before the editable card that followed it in the
+    // file (BZERO / BSCALE came before HISTORY, so they move up with it).
+    assert_eq!(&order[5..10], ["OBJECT", "BZERO", "BSCALE", "HISTORY", "EXPTIME"], "{order:?}");
+    // Untouched EXPTIME keeps its line, the data its bytes and offset.
+    let text = String::from_utf8_lossy(&out[..2880]);
+    assert!(text.contains("EXPTIME =          1.50000E+01 / seconds, as written"));
+    assert_eq!(&out[2880..], &bytes[2880..]);
+    let a = doc(&bytes).read_image(0, &ReadOptions::default()).unwrap();
+    let b = back.read_image(0, &ReadOptions::default()).unwrap();
+    assert_eq!(a.data, b.data);
+}
+
+#[test]
+fn long_strings_hierarch_and_long_commentary() {
+    let bytes = fits(PLAIN, &data());
+    let mut edits = same(&doc(&bytes).editable_cards(0).unwrap());
+    let long = "a very long string value that cannot possibly fit in one single eighty-column card, so it continues";
+    edits.push(CardEdit { keyword: "NOTES".into(), value: Some(Value::String(long.into())), comment: None, original: None });
+    edits.push(CardEdit { keyword: "ESO DET DIT".into(), value: Some(Value::Float(1.5)), comment: Some("exposure".into()), original: None });
+    let history = "x".repeat(150);
+    edits.push(CardEdit { keyword: "HISTORY".into(), value: None, comment: Some(history.clone()), original: None });
+    let (out, warnings) = edit(&bytes, 0, &edits, &HeaderEditOptions::default()).unwrap();
+    assert_eq!(warnings.iter().map(|w| w.code).collect::<Vec<_>>(), ["commentary_split"]);
+    let header = doc(&out).header(0).unwrap();
+    assert_eq!(header.get_str("NOTES"), Some(long));
+    assert_eq!(header.get_f64("ESO DET DIT"), Some(1.5));
+    assert_eq!(header.history().collect::<String>(), format!("taken at the observatory{history}"));
+    assert!(String::from_utf8_lossy(&out[..5760]).contains("CONTINUE"));
+}
+
+#[test]
+fn locked_managed_and_invalid_cards_are_refused() {
+    let bytes = fits(PLAIN, &data());
+    let d = doc(&bytes);
+    let base = same(&d.editable_cards(0).unwrap());
+    let cases = [
+        CardEdit { keyword: "BITPIX".into(), value: Some(Value::Int(8)), comment: None, original: None },
+        CardEdit { keyword: "NAXIS1".into(), value: Some(Value::Int(9)), comment: None, original: None },
+        CardEdit { keyword: "BZERO".into(), value: Some(Value::Int(0)), comment: None, original: None },
+        CardEdit { keyword: "CHECKSUM".into(), value: Some(Value::String("x".into())), comment: None, original: None },
+        CardEdit { keyword: "BAD=KEY".into(), value: Some(Value::Int(1)), comment: None, original: None },
+        CardEdit { keyword: "PI".into(), value: Some(Value::Float(f64::NAN)), comment: None, original: None },
+        CardEdit { keyword: "NAME".into(), value: Some(Value::String("é".into())), comment: None, original: None },
+        CardEdit { keyword: "HISTORY".into(), value: Some(Value::Int(1)), comment: None, original: None },
+        CardEdit { keyword: "LONGKEYWORD".into(), value: None, comment: Some("text".into()), original: None },
+    ];
+    for case in cases {
+        let mut edits = base.clone();
+        edits.push(case.clone());
+        let err = d.edit_header(0, &edits, &HeaderEditOptions::default()).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "{case:?}: {err:?}");
+        assert!(err.to_string().contains("HDU 0"), "{err}");
+    }
+}
+
+#[test]
+fn a_growing_header_moves_the_data_by_whole_blocks() {
+    let bytes = fits(PLAIN, &data());
+    let mut edits = same(&doc(&bytes).editable_cards(0).unwrap());
+    for i in 0..40 {
+        edits.push(CardEdit { keyword: format!("KEY{i}"), value: Some(Value::Int(i)), comment: None, original: None });
+    }
+    let (out, _) = edit(&bytes, 0, &edits, &HeaderEditOptions::default()).unwrap();
+    assert_eq!(out.len(), bytes.len() + 2880);
+    assert_eq!(&out[5760..], &bytes[2880..]);
+    let back = doc(&out);
+    assert_eq!(back.header(0).unwrap().get_i64("KEY39"), Some(39));
+    assert_eq!(back.read_image(0, &ReadOptions::default()).unwrap().data, doc(&bytes).read_image(0, &ReadOptions::default()).unwrap().data);
+
+    // And shrinking back.
+    let fewer = same(&back.editable_cards(0).unwrap())[..4].to_vec();
+    let (shrunk, _) = edit(&out, 0, &fewer, &HeaderEditOptions::default()).unwrap();
+    assert_eq!(shrunk, bytes);
+}
+
+fn written(checksum: bool, hdus: usize) -> Vec<u8> {
+    let mut writer = FitsWriter::new();
+    let mut header = Header::from_cards(vec![Card::new("OBJECT", Value::String("M27".into()), None)], Vec::new());
+    if hdus > 1 {
+        writer.add_empty_primary(&header).unwrap();
+    }
+    for i in 0..hdus.max(1) - usize::from(hdus > 1) {
+        header = Header::from_cards(vec![Card::new("EXTNAME", Value::String(format!("SCI{i}")), None)], Vec::new());
+        let options = WriteImageOptions { checksum, ..Default::default() };
+        writer.add_image(&header, &PixelData::I16(vec![i as i16, 2, 3, 4, 5, 6]), &options).unwrap();
+    }
+    writer.finish().unwrap()
+}
+
+#[test]
+fn checksums_are_kept_valid() {
+    let bytes = written(true, 1);
+    let d = doc(&bytes);
+    assert!(d.verify_checksums().unwrap().is_empty());
+    let mut edits = same(&d.editable_cards(0).unwrap());
+    edits.push(CardEdit { keyword: "OBSERVER".into(), value: Some(Value::String("me".into())), comment: None, original: None });
+    let (out, warnings) = edit(&bytes, 0, &edits, &HeaderEditOptions::default()).unwrap();
+    assert!(warnings.is_empty());
+    let back = doc(&out);
+    assert!(back.header(0).unwrap().get("CHECKSUM").is_some());
+    assert!(back.verify_checksums().unwrap().is_empty(), "{:?}", back.verify_checksums());
+
+    // Removed on request; added on request (data summed when no DATASUM).
+    let removed = edit(&bytes, 0, &edits, &HeaderEditOptions { checksum: ChecksumPolicy::Remove }).unwrap().0;
+    assert!(doc(&removed).header(0).unwrap().get("CHECKSUM").is_none());
+    let plain = written(false, 1);
+    let plain_edits = same(&doc(&plain).editable_cards(0).unwrap());
+    let added = edit(&plain, 0, &plain_edits, &HeaderEditOptions { checksum: ChecksumPolicy::Always }).unwrap().0;
+    let back = doc(&added);
+    assert!(back.header(0).unwrap().get("DATASUM").is_some());
+    assert!(back.verify_checksums().unwrap().is_empty());
+}
+
+#[test]
+fn a_checksum_already_wrong_is_reported() {
+    let mut bytes = written(true, 1);
+    let at = bytes.len() - 2880; // corrupt one data byte
+    bytes[at] ^= 0xff;
+    let edits = same(&doc(&bytes).editable_cards(0).unwrap());
+    let (_, warnings) = edit(&bytes, 0, &edits, &HeaderEditOptions::default()).unwrap();
+    assert!(warnings.iter().any(|w| w.code == "checksum_was_invalid"), "{warnings:?}");
+}
+
+#[test]
+fn editing_one_hdu_of_several_leaves_the_others_alone() {
+    let bytes = written(true, 4); // empty primary + 3 images
+    let d = doc(&bytes);
+    for index in [0, 2, 3] {
+        let mut edits = same(&d.editable_cards(index).unwrap());
+        edits.push(CardEdit { keyword: "NOTE".into(), value: Some(Value::String(format!("hdu {index}"))), comment: None, original: None });
+        let (out, _) = edit(&bytes, index, &edits, &HeaderEditOptions::default()).unwrap();
+        let back = doc(&out);
+        assert_eq!(back.hdus().len(), 4);
+        assert!(back.verify_checksums().unwrap().is_empty());
+        for other in 0..4 {
+            let note = back.header(other).unwrap().get_str("NOTE").map(str::to_string);
+            assert_eq!(note, (other == index).then(|| format!("hdu {index}")), "HDU {other} after editing {index}");
+            if other != 0 {
+                assert_eq!(back.read_image(other, &ReadOptions::default()).unwrap().data,
+                           d.read_image(other, &ReadOptions::default()).unwrap().data);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lazy_document_edits_the_same_and_reads_no_data_for_it() {
+    let bytes = written(true, 1);
+    let lazy = Document::open(bytes.clone(), &ParseOptions::default()).unwrap();
+    let mut edits = same(&lazy.editable_cards(0).unwrap());
+    edits[0].value = Some(Value::String("SCI-renamed".into()));
+    let parts = lazy.edit_header(0, &edits, &HeaderEditOptions::default()).unwrap().parts;
+    let memory = doc(&bytes).edit_header(0, &edits, &HeaderEditOptions::default()).unwrap().parts;
+    assert_eq!(parts, memory);
+}
+
+#[test]
+fn compressed_and_xisf_headers_are_not_editable_yet() {
+    let path = format!("{}/../../test/data/compressed/tiles/cube.rice.fits.fz", env!("CARGO_MANIFEST_DIR"));
+    let d = doc(&std::fs::read(path).unwrap());
+    assert!(matches!(d.editable_cards(1), Err(Error::Unsupported { .. })));
+    assert!(d.editable_cards(0).is_ok(), "the empty primary is plain FITS");
+}
+
+#[test]
+fn every_fixture_comes_back_identical_when_nothing_changes() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|e| e == "fits" || e == "fts" || e == "fz") {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/data"), &mut files);
+    let mut checked = 0;
+    for path in files {
+        let bytes = std::fs::read(&path).unwrap();
+        let Ok(d) = Document::from_bytes(bytes.clone(), &ParseOptions::default()) else { continue };
+        // A checksum that is already wrong would be "repaired": not identical.
+        if !d.verify_checksums().unwrap().is_empty() {
+            continue;
+        }
+        for hdu in d.hdus() {
+            let Ok(cards) = d.editable_cards(hdu.index) else { continue };
+            let result = d.edit_header(hdu.index, &same(&cards), &HeaderEditOptions::default()).unwrap();
+            assert!(assemble(&bytes, &result.parts) == bytes, "{} HDU {}", path.display(), hdu.index);
+            checked += 1;
+        }
+    }
+    assert!(checked > 20, "only {checked} HDUs checked");
+}

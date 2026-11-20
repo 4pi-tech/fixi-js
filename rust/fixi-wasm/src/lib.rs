@@ -142,6 +142,7 @@ pub extern "C" fn fixi_blob_free(blob: i32) -> i32 {
 mod tables;
 mod sources;
 mod write;
+mod edits;
 
 fn new_buf(bytes: Vec<u8>) -> i32 {
     BUFS.with(|t| t.borrow_mut().insert(bytes))

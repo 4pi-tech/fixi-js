@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use crate::cfa::{self, Cfa, Debayer};
+use crate::edit::{self, CardEdit, ChecksumPolicy, EditableCard, HeaderEditOptions, HeaderEditResult, Part};
 use crate::error::{Error, Warning};
 use crate::source::{read_range, ByteSource};
 use crate::fits;
@@ -250,11 +251,15 @@ impl Document {
     /// A document opened from a source reads the whole file for this, in
     /// chunks; an error is a source that could not deliver it.
     pub fn verify_checksums(&self) -> Result<Vec<Warning>, Error> {
+        self.verify_checksums_of(None)
+    }
+
+    fn verify_checksums_of(&self, only: Option<usize>) -> Result<Vec<Warning>, Error> {
         let mut out = Vec::new();
         let Parsed::Fits(hdus) = &self.parsed else {
             return Ok(out);
         };
-        for hdu in hdus {
+        for hdu in hdus.iter().filter(|h| only.is_none_or(|i| h.index == i)) {
             let checksum = hdu.header.get("CHECKSUM").and_then(|v| v.as_str());
             let datasum = hdu.header.get("DATASUM").map(|v| v.to_text());
             if checksum.is_none() && datasum.is_none() {
@@ -455,6 +460,103 @@ impl Document {
 }
 
 impl Document {
+    /// The cards of HDU `index` a user may edit (spec 11): all but the
+    /// locked ones (what the data's layout and meaning depend on) and the
+    /// checksums. Uncompressed FITS HDUs only, in this phase.
+    pub fn editable_cards(&self, index: usize) -> Result<Vec<EditableCard>, Error> {
+        let hdu = self.editable_hdu(index)?;
+        Ok(edit::editable(&hdu.records))
+    }
+
+    fn editable_hdu(&self, index: usize) -> Result<&fits::ParsedHdu, Error> {
+        let Parsed::Fits(hdus) = &self.parsed else {
+            return Err(Error::Unsupported { hdu: Some(index), what: "editing an XISF header".to_string() });
+        };
+        let hdu = hdus.get(index).ok_or(Error::IndexOutOfRange { index, count: hdus.len() })?;
+        if hdu.tiled.is_some() {
+            return Err(Error::Unsupported { hdu: Some(index), what: "editing a tile-compressed image's header".to_string() });
+        }
+        Ok(hdu)
+    }
+
+    /// HDU `index` with its header rebuilt from `cards` (the full, ordered
+    /// list of editable cards wanted), as parts of the new file: the bytes
+    /// before the header and from the data on are ranges of this one, never
+    /// copied (spec 11).
+    pub fn edit_header(&self, index: usize, cards: &[CardEdit], options: &HeaderEditOptions) -> Result<HeaderEditResult, Error> {
+        let hdu = self.editable_hdu(index)?;
+        let header_len = (hdu.cards.len() * crate::FITS_CARD_SIZE).div_ceil(crate::FITS_BLOCK_SIZE) * crate::FITS_BLOCK_SIZE;
+        let header_start = hdu.data_offset - header_len;
+        let total = match &self.storage {
+            Storage::Memory(bytes) => bytes.len() as u64,
+            Storage::Lazy { source, .. } => source.len(),
+        };
+        let mut warnings = Vec::new();
+
+        // The data does not change: its sum is the old DATASUM when there is
+        // one, else read once (only when a checksum is wanted).
+        // Keep: the checksum cards the HDU had, no more. Always: both.
+        let (has_checksum, has_datasum) = (hdu.header.contains_key("CHECKSUM"), hdu.header.contains_key("DATASUM"));
+        let (checksum, datasum_card) = match options.checksum {
+            ChecksumPolicy::Keep => (has_checksum, has_datasum),
+            ChecksumPolicy::Always => (true, true),
+            ChecksumPolicy::Remove => (false, false),
+        };
+        let sums = if checksum || datasum_card {
+            let declared = hdu.header.get("DATASUM").and_then(|v| v.to_text().trim().parse::<u32>().ok());
+            let datasum = match declared {
+                Some(sum) => sum,
+                None => self.data_sum(hdu)?,
+            };
+            Some(edit::Checksums { datasum, checksum, datasum_card })
+        } else {
+            None
+        };
+        if hdu.header.contains_key("CHECKSUM") || hdu.header.contains_key("DATASUM") {
+            for w in self.verify_checksums_of(Some(index))? {
+                warnings.push(Warning::new(
+                    "checksum_was_invalid",
+                    Some(index),
+                    format!("{} (before the edit)", w.message),
+                ));
+            }
+        }
+
+        let rebuilt = edit::rebuild(index, &hdu.records, cards, sums)?;
+        warnings.extend(rebuilt.warnings);
+        let new_header = rebuilt.blocks;
+        let length = header_start as u64 + new_header.len() as u64 + (total - hdu.data_offset as u64);
+        let mut parts = Vec::with_capacity(3);
+        if header_start > 0 {
+            parts.push(Part::Source { start: 0, end: header_start as u64 });
+        }
+        parts.push(Part::Bytes(new_header));
+        if (hdu.data_offset as u64) < total {
+            parts.push(Part::Source { start: hdu.data_offset as u64, end: total });
+        }
+        Ok(HeaderEditResult { parts, length, cards: rebuilt.cards, warnings })
+    }
+
+    /// The ones' complement sum of an HDU's data blocks (padding included).
+    fn data_sum(&self, hdu: &fits::ParsedHdu) -> Result<u32, Error> {
+        let data_len = hdu.data_length.div_ceil(crate::FITS_BLOCK_SIZE) * crate::FITS_BLOCK_SIZE;
+        let (start, end) = (hdu.data_offset, hdu.data_offset + data_len);
+        match &self.storage {
+            Storage::Memory(bytes) => Ok(fits::checksum::sum32(&bytes[start..end], 0)),
+            Storage::Lazy { source, .. } => {
+                let mut dsum = 0u32;
+                let mut at = start;
+                while at < end {
+                    let next = (at + CHECKSUM_CHUNK).min(end);
+                    source.prepare(&[(at as u64, next as u64)])?;
+                    dsum = fits::checksum::sum32(&read_range(&**source, at as u64, next as u64)?, dsum);
+                    at = next;
+                }
+                Ok(dsum)
+            }
+        }
+    }
+
     /// The header of HDU `index`, cards in file order. For a tile-compressed
     /// image, the header of the image it holds (as cfitsio presents it); the
     /// header of the compressed table itself is [`Hdu::header`].
