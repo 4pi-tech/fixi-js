@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.26.0
+
+Rows of a table filtered and sorted (spec 14): `Fixi.selectRows(source,
+hdu, {filter, sort, descending})` and `doc.selectRows` give the row
+numbers that pass a filter (the binning filter's language), in the order
+of a column (stable, NaN and blanks last). For table views that read
+rows as they scroll.
+
 ## 0.25.0
 
 Every projection JS9 and DS9 read, their distortions, and `.Z` files

@@ -176,6 +176,23 @@ namespace FixiRuntime {
       );
     };
 
+    /**
+     * The rows of a table HDU that pass `filter` (the binning filter's
+     * language), sorted on `sort` (a column; `descending` for largest
+     * first): row numbers from 0, in display order (spec 14).
+     */
+    Fixi.selectRows = function selectRows(
+      source: any,
+      hduIndex: number,
+      options?: FixiSelectRowsOptions
+    ): Promise<Uint32Array> {
+      const strict =
+        FixiCore.normalizeComplianceMode(Fixi, options && options.fitsCompliance) === Fixi.COMPLIANCE_MODES.STRICT;
+      return FixiWasmRuntime.init(options).then(() =>
+        FixiRustAdapterHdu.selectRows(source, hduIndex, strict, options)
+      );
+    };
+
     Fixi.createRustWasmAdapter = function createRustWasmAdapter(): any {
       if (!FixiWasmRuntime.isReady()) {
         throw new Error('Fixi Rust/WASM runtime is not initialized; call Fixi.init() first');

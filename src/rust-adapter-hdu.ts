@@ -397,6 +397,22 @@ namespace FixiRustAdapterHdu {
     return JSON.parse(FixiRustAdapterSource.getDocument(cache, strict).headerJson(Number(hduIndex))).cards;
   }
 
+  /** What fixi_doc_select_rows takes, from `Fixi.selectRows`'s options. */
+  export function selectRequest(options?: FixiSelectRowsOptions): any {
+    const o = options || {};
+    return {
+      filter: typeof o.filter === "string" ? o.filter : "",
+      sort: o.sort === undefined || o.sort === null ? "" : String(o.sort),
+      descending: !!o.descending
+    };
+  }
+
+  /** Rows of table HDU `hduIndex` passing a filter, sorted (spec 14). */
+  export async function selectRows(source: any, hduIndex: number, strict: boolean, options?: FixiSelectRowsOptions): Promise<Uint32Array> {
+    const cache = await FixiRustAdapterSource.getCacheEntry(source, strict);
+    return FixiRustAdapterSource.getDocument(cache, strict).selectRows(Number(hduIndex), selectRequest(options));
+  }
+
   /** Layout of table HDU `hduIndex` (spec 5). */
   export async function readTable(source: any, hduIndex: number, strict: boolean): Promise<FixiTableInfo> {
     const cache = await FixiRustAdapterSource.getCacheEntry(source, strict);

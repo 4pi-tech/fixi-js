@@ -68,6 +68,7 @@ namespace FixiWasmRuntime {
     fixi_doc_edit_header(doc: number, index: number, ptr: number, len: number, errOut: number): number;
     fixi_doc_read_column(doc: number, index: number, optsPtr: number, optsLen: number, errOut: number): number;
     fixi_doc_bin_table(doc: number, index: number, optsPtr: number, optsLen: number, errOut: number): number;
+    fixi_doc_select_rows(doc: number, index: number, optsPtr: number, optsLen: number, errOut: number): number;
     fixi_blob_meta(blob: number): number;
     fixi_blob_data_ptr(blob: number): number;
     fixi_blob_data_bytes(blob: number): number;
@@ -747,6 +748,20 @@ namespace FixiWasmRuntime {
       const blob = takeBlob(withJson(request, (ptr, len) => exports.fixi_doc_bin_table(live, index, ptr, len, errOut())));
       const image = new Int32Array(blob.bytes.buffer, blob.bytes.byteOffset, blob.bytes.byteLength / 4);
       return { meta: blob.meta, image };
+    }
+
+    /** Rows of table HDU `index` passing a filter, sorted (spec 14). */
+    selectRows(index: number, request: FixiSelectRowsOptions): Uint32Array {
+      const exports = currentExports();
+      const live = this.live();
+      const blob = takeBlob(withJson(request || {}, (ptr, len) => exports.fixi_doc_select_rows(live, index, ptr, len, errOut())));
+      // Little-endian u32, copied out of WASM memory (and aligned).
+      const rows = new Uint32Array(blob.meta.count);
+      const view = new DataView(blob.bytes.buffer, blob.bytes.byteOffset, blob.bytes.byteLength);
+      for (let i = 0; i < rows.length; i += 1) {
+        rows[i] = view.getUint32(i * 4, true);
+      }
+      return rows;
     }
 
     readImage(index: number, options?: FixiReadImageOptions): { metaJson: string; image: any } {

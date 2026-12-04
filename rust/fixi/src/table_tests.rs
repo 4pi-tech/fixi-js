@@ -1,7 +1,10 @@
 //! Tables (spec 5) on the fixtures in test/data/tables, whose contents are
 //! known from test/data/scripts/make-table-fixtures.js.
 
-use crate::table::{bin_events, BinOptions, ColumnData, ColumnReadOptions, ColumnRef, TableKind};
+use crate::table::{
+    bin_events, select_rows, BinOptions, ColumnData, ColumnReadOptions, ColumnRef, SelectOptions,
+    TableKind,
+};
 use crate::{Document, ParseOptions};
 
 fn fixture(name: &str) -> Document {
@@ -226,4 +229,73 @@ fn binning_picks_and_counts() {
     .is_err());
     // Images are not tables.
     assert!(doc.read_table(0).is_err());
+}
+
+#[test]
+fn rows_selected_and_sorted() {
+    let doc = fixture("events.fits");
+    let t = doc.read_table(1).unwrap();
+    let ColumnData::I32(pha) = read(&doc, "PHA", true) else {
+        panic!()
+    };
+    let select = |filter: Option<&str>, sort: Option<&str>, descending: bool| {
+        select_rows(
+            &t,
+            &SelectOptions {
+                filter: filter.map(String::from),
+                sort: sort.map(String::from),
+                descending,
+            },
+        )
+    };
+
+    // Everything, in the table's order.
+    let all = select(None, None, false).unwrap();
+    assert_eq!(all, (0..5000u32).collect::<Vec<_>>());
+    assert_eq!(select(Some("   "), None, false).unwrap().len(), 5000);
+
+    // The filter: the rows the binning filter keeps, in order.
+    let rows = select(Some("PHA=100:200 && FLAG"), None, false).unwrap();
+    let expected: Vec<u32> = (0..5000u32)
+        .filter(|&r| (100..=200).contains(&pha[r as usize]) && r % 5 == 0)
+        .collect();
+    assert_eq!(rows, expected);
+
+    // Sorted on a number, both ways, ties in the table's order (stable).
+    let up = select(None, Some("pha"), false).unwrap();
+    assert!(up.windows(2).all(|w| {
+        let (a, b) = (pha[w[0] as usize], pha[w[1] as usize]);
+        a < b || (a == b && w[0] < w[1])
+    }));
+    let down = select(Some("PHA > 300"), Some("4"), true).unwrap();
+    assert!(down.iter().all(|&r| pha[r as usize] > 300));
+    assert!(down.windows(2).all(|w| {
+        let (a, b) = (pha[w[0] as usize], pha[w[1] as usize]);
+        a > b || (a == b && w[0] < w[1])
+    }));
+
+    // Sorted on strings: blanks last, whichever way.
+    let ColumnData::Str(names) = read(&doc, "NAME", true) else {
+        panic!()
+    };
+    for descending in [false, true] {
+        let by_name = select(None, Some("NAME"), descending).unwrap();
+        let sorted: Vec<&str> = by_name.iter().map(|&r| names[r as usize].as_str()).collect();
+        let filled = sorted.iter().take_while(|s| !s.is_empty()).count();
+        assert_eq!(filled, names.iter().filter(|s| !s.is_empty()).count());
+        assert!(sorted[filled..].iter().all(|s| s.is_empty()));
+        assert!(sorted[..filled].windows(2).all(|w| if descending { w[0] >= w[1] } else { w[0] <= w[1] }));
+    }
+
+    // 64-bit integers sort as numbers.
+    let by_grade = select(None, Some("GRADE"), false).unwrap();
+    assert_eq!(by_grade[0], 0);
+
+    // Not sortable, unknown, broken: errors that say so.
+    let err = select(None, Some("STATUS"), false).unwrap_err().to_string();
+    assert!(err.contains("8 values per row"), "{err}");
+    let err = select(None, Some("NOPE"), false).unwrap_err().to_string();
+    assert!(err.contains("no column named NOPE"), "{err}");
+    let err = select(Some("PHA >"), None, false).unwrap_err().to_string();
+    assert!(!err.is_empty());
 }

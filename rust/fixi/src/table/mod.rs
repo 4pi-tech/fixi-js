@@ -1,8 +1,10 @@
 //! FITS tables (spec 5): binary (`BINTABLE`) and ASCII (`TABLE`)
-//! extensions, typed column reads, event binning and row filters.
+//! extensions, typed column reads, event binning, row filters, and rows
+//! selected and sorted.
 
 pub(crate) mod bin;
 pub(crate) mod filter;
+pub(crate) mod select;
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -14,6 +16,7 @@ use crate::header::{Header, Value};
 
 pub use bin::{bin_events, BinOptions, BinnedImage};
 pub use filter::Filter;
+pub use select::{select_rows, SelectOptions};
 
 /// Whether a table is binary or ASCII.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

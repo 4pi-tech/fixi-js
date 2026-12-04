@@ -20,6 +20,7 @@ functional reference and, natively, as a test oracle.
 | 11 | `11-header-editing.md` | Edit an HDU's header in place, data untouched (FITS, then .fz, then XISF) | Medium |
 | 12 | `12-exact-wcs.md` | Exact celestial WCS in wcs-lite: projections, SIP, systems | High |
 | 13 | `13-all-projections.md` | Every WCSLIB projection, TPV / TNX / ZPX, `Fixi.wcs`, `.Z` input | High |
+| 14 | `14-select-rows.md` | Rows of a table filtered (binning's filter language) and sorted | Medium |
 
 ## Recommended execution order
 

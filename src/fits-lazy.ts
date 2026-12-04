@@ -128,6 +128,11 @@ namespace FixiLazy {
       return this.run((doc) => JSON.parse(doc.readTableJson(Number(hduIndex))));
     }
 
+    /** As `Fixi.selectRows`. */
+    selectRows(hduIndex: number, options?: FixiSelectRowsOptions): Promise<Uint32Array> {
+      return this.run((doc) => doc.selectRows(Number(hduIndex), FixiRustAdapterHdu.selectRequest(options)));
+    }
+
     /** As `Fixi.readColumn`. */
     readColumn(hduIndex: number, column: string | number, options?: FixiReadColumnOptions): Promise<FixiColumn> {
       return this.run((doc) => FixiRustAdapterHdu.columnFrom(doc, hduIndex, column, options || {}));

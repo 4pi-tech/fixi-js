@@ -1,7 +1,9 @@
-//! Table exports (spec 5): column layout, typed columns, event binning.
+//! Table exports (spec 5): column layout, typed columns, event binning;
+//! rows selected and sorted (spec 14).
 
 use fixi::table::{
-    bin_events, BinOptions, ColumnData, ColumnInfo, ColumnReadOptions, ColumnRef, TableKind,
+    bin_events, select_rows, BinOptions, ColumnData, ColumnInfo, ColumnReadOptions, ColumnRef,
+    SelectOptions, TableKind,
 };
 use serde_json::{json, Map, Value as Json};
 
@@ -410,5 +412,55 @@ pub extern "C" fn fixi_doc_bin_table(
         });
         let data: Vec<u8> = binned.data.iter().flat_map(|v| v.to_ne_bytes()).collect();
         new_blob(&info, data)
+    })
+}
+
+/// The rows of table HDU `index` that pass `filter`, sorted on `sort`
+/// (`descending` for largest first): `{filter, sort, descending}`. A blob:
+/// the row numbers (from 0) as little-endian u32, and `{count, total}` in
+/// the metadata.
+#[no_mangle]
+pub extern "C" fn fixi_doc_select_rows(
+    doc: i32,
+    index: usize,
+    opts_ptr: *const u8,
+    opts_len: usize,
+    err_out: *mut u32,
+) -> i32 {
+    clear(err_out);
+    let req = match options(opts_ptr, opts_len) {
+        Ok(o) => o,
+        Err(message) => return fail(err_out, ERR_INVALID_ARGUMENT, "invalid_argument", message),
+    };
+    let text = |key: &str| match req.get(key) {
+        Some(Json::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(Json::Number(n)) => Some(n.to_string()),
+        _ => None,
+    };
+    let opts = SelectOptions {
+        filter: text("filter"),
+        sort: text("sort"),
+        descending: req.get("descending").and_then(Json::as_bool).unwrap_or(false),
+    };
+    DOCS.with(|t| {
+        let docs = t.borrow();
+        let Some(doc) = docs.get(doc) else {
+            return fail(
+                err_out,
+                ERR_INVALID_HANDLE,
+                "invalid_handle",
+                format!("unknown document handle {}", doc),
+            );
+        };
+        let table = match doc.read_table(index) {
+            Ok(t) => t,
+            Err(error) => return fail_fixi(err_out, error),
+        };
+        let rows = match select_rows(&table, &opts) {
+            Ok(r) => r,
+            Err(error) => return fail_fixi(err_out, error),
+        };
+        let data: Vec<u8> = rows.iter().flat_map(|r| r.to_le_bytes()).collect();
+        new_blob(&json!({ "count": rows.len(), "total": table.nrows }), data)
     })
 }

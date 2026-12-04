@@ -343,6 +343,19 @@ interface FixiReadColumnOptions extends FixiInitOptions {
   scaling?: boolean;
 }
 
+/** Options of `Fixi.selectRows` (spec 14). */
+interface FixiSelectRowsOptions extends FixiInitOptions {
+  /**
+   * Row filter, in the binning filter's language: `PHA > 100 && FLAG`,
+   * `X=4000:4200`, arithmetic, comparisons, `abs()`, `log10()`…
+   */
+  filter?: string;
+  /** Column to sort on: name (case-insensitive) or field number from 1. */
+  sort?: string | number;
+  /** Largest first (NaN and blank strings stay last). */
+  descending?: boolean;
+}
+
 /** Result of `Fixi.readColumn`. */
 interface FixiColumn {
   column: string;
