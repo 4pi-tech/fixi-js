@@ -18,6 +18,7 @@ functional reference and, natively, as a test oracle.
 | 9 | `09-decode-loop-performance.md` | Hoist per-pixel dispatch out of decode loops | Low |
 | 10 | `10-bayer-debayering.md` | Detect Bayer (CFA) frames, debayer to RGB (bilinear, superpixel) | Medium |
 | 11 | `11-header-editing.md` | Edit an HDU's header in place, data untouched (FITS, then .fz, then XISF) | Medium |
+| 12 | `12-exact-wcs.md` | Exact celestial WCS in wcs-lite: projections, SIP, systems | High |
 
 ## Recommended execution order
 

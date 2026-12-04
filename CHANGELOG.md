@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.24.0
+
+Exact celestial WCS in the JS9 adapter (spec 12). wcs-lite was linear (no
+projection, no cos δ, no distortion): right at the reference pixel only,
+arcminutes off at the edge of a wide field, meaningless near a pole.
+
+- Projections TAN, SIN, ARC, STG, ZEA, CAR, CEA, MER, SFL, AIT (FITS WCS
+  paper II), with SIP distortion (`AP`/`BP` when given, else iteration),
+  `PC` matrices, `LONPOLE` / `LATPOLE`, swapped axes. Matches astropy
+  (WCSLIB) to 0.01″ (`test/wcs.test.js`).
+- Headers it cannot do exactly get no WCS (`initwcs` returns 0): other
+  projections, other distortions (`TPV`, `ZPX`, `-TAB`), generalised SIN,
+  `PV1_n`, a celestial axis without its pair, no `CD` nor `CDELT`.
+- Systems: the native one from the header (galactic and ecliptic axes were
+  labelled FK5; no `RADESYS` nor `EQUINOX` is now ICRS, was FK5).
+  `wcssys` converts between ICRS, FK5 (any equinox), galactic and ecliptic
+  instead of relabelling; FK4 is kept as it is (switching it is refused).
+- Off the projection, `pix2wcs` / `wcs2pix` return an empty string.
+- `wcsinfo` adds `equinox`.
+
 ## 0.23.0
 
 Editing XISF headers (spec 11, phase 3): the FITS keywords of an image.

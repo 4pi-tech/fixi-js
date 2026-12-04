@@ -71,6 +71,14 @@ All fixtures were copied from local source files under:
   `TDIM (3,2)`, 1PJ and 1QD variable-length arrays). `ascii.fits`: an ASCII
   table (`A10`, `I6` with a `******` null, `F8.3`, `E12.4`, `D15.7`).
 
+- `wcs/astropy-cases.json`: reference coordinates for `test/wcs.test.js`,
+  computed with astropy (WCSLIB) by
+  `python test/data/scripts/make-wcs-cases.py test/data/wcs/astropy-cases.json`:
+  16 synthetic headers (TAN, TAN-SIP with and without AP/BP, PC, CROTA2,
+  a pole in the field, FK5 J2015, SIN, ARC, STG, ZEA galactic, CAR, CEA,
+  MER, SFL, AIT, swapped axes), pixel -> sky at six pixels each, the same
+  in other systems, and six headers that must get no WCS. No image data.
+
 | File | Size (bytes) | SHA256 |
 |---|---:|---|
 | `tables/events.fits` | 204480 | `e5b87746a4c430faf9b53fcbcffc422c27f4b419b45294e2fc3988d6b1f11396` |

@@ -15,7 +15,8 @@ function headerText(header) {
     .join("\n");
 }
 
-// Linear CD transform (what wcs-lite computes), from the header numbers.
+// Linear CD transform from the header numbers: the sub-image header must
+// keep it consistent (wcs-lite projects it further; see wcs.test.js).
 function world(h, x, y) {
   const dx = x - h.CRPIX1;
   const dy = y - h.CRPIX2;
