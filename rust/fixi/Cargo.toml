@@ -1,6 +1,6 @@
 [package]
 name = "fixi"
-version = "0.24.0"
+version = "0.24.1"
 description = "Pure Rust FITS / XISF reader and image analysis (zscale, star metrics)."
 edition.workspace = true
 publish.workspace = true

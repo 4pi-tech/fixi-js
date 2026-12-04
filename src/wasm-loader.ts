@@ -104,6 +104,13 @@ namespace FixiWasmRuntime {
     return typeof document !== "undefined";
   }
 
+  // The core is read from disk only in Node itself: a Web Worker has no
+  // document either, yet loads it with fetch. A page with a DOM keeps fetch
+  // even when it exposes process (an Electron renderer).
+  function useNodeLoader(): boolean {
+    return !hasDOM() && typeof process !== "undefined" && !!process.versions && !!process.versions.node;
+  }
+
   function hasProtocol(value: string): boolean {
     return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value);
   }
@@ -238,7 +245,7 @@ namespace FixiWasmRuntime {
 
     let instantiated: WebAssembly.WebAssemblyInstantiatedSource;
     try {
-      instantiated = hasDOM() ? await loadWasmInBrowser(wasmURL) : await loadWasmInNode(wasmURL);
+      instantiated = useNodeLoader() ? await loadWasmInNode(wasmURL) : await loadWasmInBrowser(wasmURL);
     } catch (error) {
       // The default build uses WebAssembly SIMD (Chrome 91+, Firefox 89+,
       // Safari 16.4+, Node 16.4+). Older runtimes reject the module.

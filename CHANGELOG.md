@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.24.1
+
+`Fixi.init` works in a Web Worker. Without a `document` the loader took the
+runtime for Node and read `fixi_core.wasm` with `require("fs")`, failing with
+"Node require() is not available". The core now comes from disk only in Node
+itself (`process.versions.node`, no DOM); everywhere else it is fetched from
+`baseURL` (`test/worker.test.js`).
+
 ## 0.24.0
 
 Exact celestial WCS in the JS9 adapter (spec 12). wcs-lite was linear (no
