@@ -112,7 +112,7 @@ namespace FixiRuntime {
      * (the rows of a region, one compressed HDU, one table). `source` is a
      * Blob / File, a byte array, or `{ size, read(start, end) }` resolving to
      * those bytes (e.g. a Node file handle). XISF files are read whole, and
-     * gzip / bzip2-compressed files are not supported (inflate them first).
+     * gzip / bzip2 / compress (.Z) files are not supported (inflate them first).
      * The JS9 path (`extractHDU`, the adapter) is unchanged.
      */
     Fixi.open = function open(source: any, options?: FixiInitOptions): Promise<FixiLazy.Document> {

@@ -96,8 +96,8 @@ namespace FixiLazy {
 
     static async open(input: Reader, strict: boolean): Promise<Document> {
       const magic = await input.read(0, Math.min(3, input.size));
-      if ((magic[0] === 0x1f && magic[1] === 0x8b) || (magic[0] === 0x42 && magic[1] === 0x5a && magic[2] === 0x68)) {
-        throw new Error("Fixi.open: gzip / bzip2-compressed files cannot be read lazily; use Fixi.readImage, which inflates them");
+      if ((magic[0] === 0x1f && (magic[1] === 0x8b || magic[1] === 0x9d)) || (magic[0] === 0x42 && magic[1] === 0x5a && magic[2] === 0x68)) {
+        throw new Error("Fixi.open: gzip / bzip2 / compress (.Z) files cannot be read lazily; use Fixi.readImage, which inflates them");
       }
       const source = new FixiWasmRuntime.WasmSource(input.size);
       try {

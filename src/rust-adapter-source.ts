@@ -131,6 +131,10 @@ namespace FixiRustAdapterSource {
       return { bytes: await decompressBzip2(bytes), compression: "bzip2" };
     }
 
+    if (FixiCompressZ.isCompressZ(bytes)) {
+      return { bytes: FixiCompressZ.decompress(bytes), compression: "compress" };
+    }
+
     if (isLzipBytes(bytes)) {
       throw new Error("lzip-compressed FITS payload is not supported yet");
     }

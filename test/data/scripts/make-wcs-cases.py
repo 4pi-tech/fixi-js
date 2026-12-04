@@ -69,13 +69,51 @@ add('mer', {'CTYPE1': 'RA---MER', 'CTYPE2': 'DEC--MER', 'CRPIX1': 100, 'CRPIX2':
 add('sfl', {'CTYPE1': 'RA---SFL', 'CTYPE2': 'DEC--SFL', 'CRPIX1': 100, 'CRPIX2': 100, 'CRVAL1': 45.0, 'CRVAL2': 0.0, 'CDELT1': -0.2, 'CDELT2': 0.2}, 200, 200)
 add('ait-allsky', {'CTYPE1': 'GLON-AIT', 'CTYPE2': 'GLAT-AIT', 'CRPIX1': 180.5, 'CRPIX2': 90.5, 'CRVAL1': 0.0, 'CRVAL2': 0.0, 'CDELT1': -0.9, 'CDELT2': 0.9}, 360, 180)
 add('swapped-axes', {'CTYPE1': 'DEC--TAN', 'CTYPE2': 'RA---TAN', 'CRPIX1': 50, 'CRPIX2': 60, 'CRVAL1': -20.0, 'CRVAL2': 250.0, 'CDELT1': 0.001, 'CDELT2': -0.001}, 100, 120)
+# every other projection, with its PV parameters (paper II), and the distortions WCSLIB reads
+def proj(name, code, w, h, cdelt, crval, pv=None, extra=None, systems=()):
+    d = {'CTYPE1': 'RA---' + code, 'CTYPE2': 'DEC--' + code, 'CRPIX1': (w + 1) / 2, 'CRPIX2': (h + 1) / 2,
+         'CRVAL1': crval[0], 'CRVAL2': crval[1], 'CDELT1': -cdelt, 'CDELT2': cdelt}
+    for m, v in (pv or {}).items(): d[f'PV2_{m}'] = v
+    d.update(extra or {})
+    add(name, d, w, h, systems)
+proj('azp', 'AZP', 400, 300, 0.05, (30.0, 40.0), {1: 2.0, 2: 20.0})
+proj('szp', 'SZP', 400, 300, 0.05, (210.0, -30.0), {1: 1.5, 2: 160.0, 3: 70.0})
+proj('sin-slant', 'SIN', 400, 400, 0.05, (83.6, 22.0), {1: 0.12, 2: -0.2})
+proj('ncp', 'NCP', 300, 300, 0.02, (187.7, 12.4))
+proj('zpn', 'ZPN', 500, 500, 0.4, (266.4, -28.9), {0: 0.0, 1: 1.0, 2: 0.0, 3: -0.3, 5: 0.05})
+proj('air', 'AIR', 400, 400, 0.3, (10.0, 50.0), {1: 45.0})
+proj('cyp', 'CYP', 400, 300, 0.4, (100.0, 0.0), {1: 1.0, 2: 0.7071})
+proj('par', 'PAR', 400, 200, 0.9, (0.0, 0.0))
+proj('mol', 'MOL', 400, 200, 0.9, (0.0, 0.0), systems=('galactic',))
+proj('cop', 'COP', 400, 300, 0.2, (150.0, 45.0), {1: 45.0, 2: 15.0})
+proj('coe', 'COE', 400, 300, 0.2, (150.0, -45.0), {1: -45.0, 2: 15.0})
+proj('cod', 'COD', 400, 300, 0.2, (150.0, 60.0), {1: 60.0, 2: 10.0})
+proj('coo', 'COO', 400, 300, 0.2, (150.0, 30.0), {1: 30.0, 2: 20.0})
+proj('bon', 'BON', 400, 300, 0.5, (0.0, 0.0), {1: 45.0})
+proj('pco', 'PCO', 400, 300, 0.5, (40.0, 0.0))
+proj('tsc', 'TSC', 400, 300, 0.6, (0.0, 0.0))
+proj('csc', 'CSC', 400, 300, 0.6, (0.0, 0.0))
+proj('qsc', 'QSC', 400, 300, 0.6, (0.0, 0.0))
+proj('hpx', 'HPX', 400, 200, 0.9, (0.0, 0.0))
+proj('hpx-even', 'HPX', 400, 200, 0.9, (0.0, 0.0), {1: 6, 2: 4})
+proj('xph', 'XPH', 300, 300, 1.0, (0.0, 90.0))
+# a reference point moved off the projection's own (PV1_1, PV1_2), and LONPOLE / LATPOLE
+proj('car-ref-point', 'CAR', 300, 200, 0.1, (120.0, 35.0), extra={'PV1_1': 10.0, 'PV1_2': 20.0})
+proj('ait-lonpole', 'AIT', 300, 200, 0.6, (45.0, 30.0), extra={'LONPOLE': 30.0, 'LATPOLE': -60.0})
+# TPV (SCAMP)
+tpv = {'CTYPE1': 'RA---TPV', 'CTYPE2': 'DEC--TPV', 'CRPIX1': 1024.5, 'CRPIX2': 2048.5, 'CRVAL1': 150.1, 'CRVAL2': 2.2,
+       'CD1_1': -7.3e-5, 'CD1_2': 1.0e-7, 'CD2_1': -2.0e-7, 'CD2_2': 7.3e-5, 'RADESYS': 'ICRS',
+       'PV1_0': 1.2e-4, 'PV1_1': 1.0004, 'PV1_2': -1.1e-4, 'PV1_4': 2.3e-3, 'PV1_5': -1.4e-3, 'PV1_6': 8.0e-4, 'PV1_7': -9.5e-3, 'PV1_9': -8.8e-3, 'PV1_11': 3.0e-3,
+       'PV2_0': -9.0e-5, 'PV2_1': 0.9997, 'PV2_2': 2.0e-4, 'PV2_4': -1.9e-3, 'PV2_5': 1.1e-3, 'PV2_6': -5.0e-4, 'PV2_7': -9.1e-3, 'PV2_9': -8.6e-3, 'PV2_10': 1.2e-3}
+add('tpv', tpv, 2048, 4096, ('galactic',))
 # what must be refused: no WCS rather than wrong coordinates
 refused = [
-  {'CTYPE1': 'RA---TPV', 'CTYPE2': 'DEC--TPV', 'CRPIX1': 1, 'CRPIX2': 1, 'CRVAL1': 1, 'CRVAL2': 1, 'CD1_1': 1e-4, 'CD2_2': 1e-4},
-  {'CTYPE1': 'RA---MOL', 'CTYPE2': 'DEC--MOL', 'CRPIX1': 1, 'CRPIX2': 1, 'CRVAL1': 1, 'CRVAL2': 1, 'CDELT1': -1, 'CDELT2': 1},
+  {'CTYPE1': 'RA---XYZ', 'CTYPE2': 'DEC--XYZ', 'CRPIX1': 1, 'CRPIX2': 1, 'CRVAL1': 1, 'CRVAL2': 1, 'CDELT1': -1, 'CDELT2': 1},
+  {'CTYPE1': 'RA---TAN-TAB', 'CTYPE2': 'DEC--TAN-TAB', 'CRPIX1': 1, 'CRPIX2': 1, 'CRVAL1': 1, 'CRVAL2': 1, 'CDELT1': -1, 'CDELT2': 1},
   {'CTYPE1': 'RA---TAN', 'CTYPE2': 'DEC--SIN', 'CRPIX1': 1, 'CRPIX2': 1, 'CRVAL1': 1, 'CRVAL2': 1, 'CDELT1': -1, 'CDELT2': 1},
   {'CTYPE1': 'RA---TAN', 'CTYPE2': 'DEC--TAN', 'CRPIX1': 1, 'CRPIX2': 1, 'CRVAL1': 1, 'CRVAL2': 1},
-  {'CTYPE1': 'RA---SIN', 'CTYPE2': 'DEC--SIN', 'CRPIX1': 1, 'CRPIX2': 1, 'CRVAL1': 1, 'CRVAL2': 1, 'CDELT1': -1, 'CDELT2': 1, 'PV2_1': 0.1},
+  {'CTYPE1': 'RA---COP', 'CTYPE2': 'DEC--COP', 'CRPIX1': 1, 'CRPIX2': 1, 'CRVAL1': 1, 'CRVAL2': 1, 'CDELT1': -1, 'CDELT2': 1},
+  {'CTYPE1': 'RA---CEA', 'CTYPE2': 'DEC--CEA', 'CRPIX1': 1, 'CRPIX2': 1, 'CRVAL1': 1, 'CRVAL2': 1, 'CDELT1': -1, 'CDELT2': 1, 'PV2_1': 1.5},
   {'CTYPE1': 'RA---TAN', 'CTYPE2': 'LINEAR', 'CRPIX1': 1, 'CRPIX2': 1, 'CRVAL1': 1, 'CRVAL2': 1, 'CDELT1': -1, 'CDELT2': 1},
 ]
 data = {'generator': 'astropy ' + __import__('astropy').__version__, 'cases': cases, 'refused': refused}

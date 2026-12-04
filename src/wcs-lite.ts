@@ -1,10 +1,12 @@
 namespace FixiWcsLite {
   // ---------------------------------------------------------------------
-  // Celestial WCS (FITS WCS papers I and II, Calabretta & Greisen 2002),
-  // SIP distortion (Shupe et al. 2005), and conversions between ICRS/FK5,
-  // galactic and ecliptic coordinates. Exact for the projections below;
-  // a celestial header with any other projection or distortion gets no WCS
-  // (initwcs returns 0): no coordinates rather than wrong ones.
+  // Celestial WCS (FITS WCS papers I and II, Calabretta & Greisen 2002):
+  // every projection WCSLIB knows (wcs-projections.ts) with its PV
+  // parameters and reference point; SIP (Shupe et al. 2005), TPV and IRAF's
+  // TNX / ZPX distortions (wcs-distortions.ts); conversions between
+  // ICRS/FK5, galactic and ecliptic coordinates. A celestial header this
+  // cannot read exactly (an unknown projection or distortion, -TAB…) gets
+  // no WCS (initwcs returns 0): no coordinates rather than wrong ones.
   // Axes that are not celestial (no CTYPE, LINEAR, X…) keep the linear
   // transform, labelled "linear".
   // ---------------------------------------------------------------------
@@ -15,9 +17,6 @@ namespace FixiWcsLite {
   type Frame = "ICRS" | "FK5" | "FK4" | "galactic" | "ecliptic";
   type Poly = number[][];
 
-  const ZENITHAL = ["TAN", "SIN", "ARC", "STG", "ZEA"];
-  const CYLINDRICAL = ["CAR", "CEA", "MER", "SFL"];
-  const PROJECTIONS = ZENITHAL.concat(CYLINDRICAL, ["AIT"]);
 
   interface WcsContext {
     id: number;
@@ -48,9 +47,11 @@ namespace FixiWcsLite {
     alphaP: number;
     deltaP: number;
     phiP: number;
-    /** CEA λ (PV2_1). */
-    ceaLambda: number;
+    /** The projection (celestial axes only). */
+    proj: FixiWcsProjections.Projection | null;
     sip: { a: Poly | null; b: Poly | null; ap: Poly | null; bp: Poly | null } | null;
+    /** TPV, TNX or ZPX: on intermediate world coordinates. */
+    distortion: FixiWcsDistortions.Distortion | null;
   }
 
   const contexts = new Map<number, WcsContext>();
@@ -360,135 +361,19 @@ namespace FixiWcsLite {
     return sum;
   }
 
-  // --- projections: native (φ, θ) <-> projection plane (x, y), degrees ----
-
-  function project(ctx: WcsContext, phi: number, theta: number): [number, number] | null {
-    const code = ctx.ptype;
-    if (ZENITHAL.indexOf(code) >= 0) {
-      const t = theta * D2R;
-      let r: number;
-      switch (code) {
-        case "TAN":
-          if (theta <= 0) {
-            return null;
-          }
-          r = R2D * Math.cos(t) / Math.sin(t);
-          break;
-        case "SIN":
-          if (theta < 0) {
-            return null;
-          }
-          r = R2D * Math.cos(t);
-          break;
-        case "ARC":
-          r = 90 - theta;
-          break;
-        case "STG":
-          if (theta <= -90) {
-            return null;
-          }
-          r = 2 * R2D * Math.tan((90 - theta) * D2R / 2);
-          break;
-        default: // ZEA
-          r = 2 * R2D * Math.sin((90 - theta) * D2R / 2);
-      }
-      return [r * Math.sin(phi * D2R), -r * Math.cos(phi * D2R)];
-    }
-    // φ in [-180, 180] for the cylindrical and AIT projections.
-    const p = ((phi + 540) % 360) - 180;
-    switch (code) {
-      case "CAR":
-        return [p, theta];
-      case "CEA":
-        return [p, R2D * Math.sin(theta * D2R) / ctx.ceaLambda];
-      case "MER":
-        if (Math.abs(theta) >= 90) {
-          return null;
-        }
-        return [p, R2D * Math.log(Math.tan((90 + theta) * D2R / 2))];
-      case "SFL":
-        return [p * Math.cos(theta * D2R), theta];
-      case "AIT": {
-        const t = theta * D2R;
-        const g = R2D * Math.sqrt(2 / (1 + Math.cos(t) * Math.cos(p * D2R / 2)));
-        return [2 * g * Math.cos(t) * Math.sin(p * D2R / 2), g * Math.sin(t)];
-      }
-    }
-    return null;
-  }
-
-  function deproject(ctx: WcsContext, x: number, y: number): [number, number] | null {
-    const code = ctx.ptype;
-    if (ZENITHAL.indexOf(code) >= 0) {
-      const r = Math.hypot(x, y);
-      const phi = r === 0 ? 0 : Math.atan2(x, -y) * R2D;
-      let theta: number;
-      switch (code) {
-        case "TAN":
-          theta = Math.atan2(R2D, r) * R2D;
-          break;
-        case "SIN":
-          if (r * D2R > 1) {
-            return null;
-          }
-          theta = Math.acos(r * D2R) * R2D;
-          break;
-        case "ARC":
-          if (r > 180) {
-            return null;
-          }
-          theta = 90 - r;
-          break;
-        case "STG":
-          theta = 90 - 2 * Math.atan(r * D2R / 2) * R2D;
-          break;
-        default: // ZEA
-          if (r * D2R / 2 > 1) {
-            return null;
-          }
-          theta = 90 - 2 * Math.asin(r * D2R / 2) * R2D;
-      }
-      return [phi, theta];
-    }
-    switch (code) {
-      case "CAR":
-        return Math.abs(y) > 90 || Math.abs(x) > 180 ? null : [x, y];
-      case "CEA": {
-        const s = y * D2R * ctx.ceaLambda;
-        return Math.abs(s) > 1 || Math.abs(x) > 180 ? null : [x, Math.asin(s) * R2D];
-      }
-      case "MER":
-        return Math.abs(x) > 180 ? null : [x, 2 * Math.atan(Math.exp(y * D2R)) * R2D - 90];
-      case "SFL": {
-        if (Math.abs(y) > 90) {
-          return null;
-        }
-        const c = Math.cos(y * D2R);
-        const phi = c === 0 ? 0 : x / c;
-        return Math.abs(phi) > 180 ? null : [phi, y];
-      }
-      case "AIT": {
-        const zz = 1 - (x * D2R / 4) ** 2 - (y * D2R / 2) ** 2;
-        if (zz < 0.5) {
-          return null;
-        }
-        const z = Math.sqrt(zz);
-        const phi = 2 * Math.atan2(z * x * D2R / 2, 2 * zz - 1) * R2D;
-        const s = y * D2R * z;
-        return Math.abs(s) > 1 ? null : [phi, Math.asin(s) * R2D];
-      }
-    }
-    return null;
-  }
-
   // --- native <-> celestial spherical rotation (paper II, eqs 2 and 5) ----
 
+  // Latitudes from atan2 of the whole vector, not asin of its z: exact near
+  // the poles, where the reference point of a zenithal projection lies.
   function nativeToCelestial(ctx: WcsContext, phi: number, theta: number): [number, number] {
     const t = theta * D2R;
     const dphi = (phi - ctx.phiP) * D2R;
     const dp = ctx.deltaP * D2R;
-    const lat = Math.asin(Math.max(-1, Math.min(1, Math.sin(t) * Math.sin(dp) + Math.cos(t) * Math.cos(dp) * Math.cos(dphi)))) * R2D;
-    const lon = ctx.alphaP + Math.atan2(-Math.cos(t) * Math.sin(dphi), Math.sin(t) * Math.cos(dp) - Math.cos(t) * Math.sin(dp) * Math.cos(dphi)) * R2D;
+    const z = Math.sin(t) * Math.sin(dp) + Math.cos(t) * Math.cos(dp) * Math.cos(dphi);
+    const a = -Math.cos(t) * Math.sin(dphi);
+    const b = Math.sin(t) * Math.cos(dp) - Math.cos(t) * Math.sin(dp) * Math.cos(dphi);
+    const lat = Math.atan2(z, Math.hypot(a, b)) * R2D;
+    const lon = ctx.alphaP + Math.atan2(a, b) * R2D;
     return [((lon % 360) + 360) % 360, lat];
   }
 
@@ -496,8 +381,11 @@ namespace FixiWcsLite {
     const d = lat * D2R;
     const da = (lon - ctx.alphaP) * D2R;
     const dp = ctx.deltaP * D2R;
-    const theta = Math.asin(Math.max(-1, Math.min(1, Math.sin(d) * Math.sin(dp) + Math.cos(d) * Math.cos(dp) * Math.cos(da)))) * R2D;
-    const phi = ctx.phiP + Math.atan2(-Math.cos(d) * Math.sin(da), Math.sin(d) * Math.cos(dp) - Math.cos(d) * Math.sin(dp) * Math.cos(da)) * R2D;
+    const z = Math.sin(d) * Math.sin(dp) + Math.cos(d) * Math.cos(dp) * Math.cos(da);
+    const a = -Math.cos(d) * Math.sin(da);
+    const b = Math.sin(d) * Math.cos(dp) - Math.cos(d) * Math.sin(dp) * Math.cos(da);
+    const theta = Math.atan2(z, Math.hypot(a, b)) * R2D;
+    const phi = ctx.phiP + Math.atan2(a, b) * R2D;
     return [phi, theta];
   }
 
@@ -727,50 +615,76 @@ namespace FixiWcsLite {
       return null;
     }
 
-    const ptype = celestial ? parsePtype(ctype1) : "LINEAR";
+    let ptype = celestial ? parsePtype(ctype1) : "LINEAR";
     let frame: Frame | null = null;
     let equinox = 2000;
     let swapped = false;
     let alphaP = 0;
     let deltaP = 90;
     let phiP = 0;
-    let ceaLambda = 1;
+    let proj: FixiWcsProjections.Projection | null = null;
     let sip: WcsContext["sip"] = null;
+    let distortion: FixiWcsDistortions.Distortion | null = null;
 
     if (celestial) {
-      if (PROJECTIONS.indexOf(ptype) < 0 || parsePtype(ctype2) !== ptype) {
+      if (parsePtype(ctype2) !== ptype) {
         return null;
       }
-      // Distortions: SIP is applied; any other suffix (TPV, ZPX, -TAB…) is not.
+      // Distortions: -SIP is applied; any other suffix (-TAB…) is not.
       const suffix1 = ctype1.slice(8).replace(/^-/, "");
       const suffix2 = ctype2.slice(8).replace(/^-/, "");
-      if ((suffix1 && suffix1 !== "SIP") || (suffix2 && suffix2 !== "SIP")) {
+      if ((suffix1 && suffix1 !== "SIP") || suffix2 !== suffix1) {
         return null;
-      }
-      // Generalised SIN (NCP, slant): not handled.
-      if (ptype === "SIN" && (num(header, "PV2_1") || num(header, "PV2_2"))) {
-        return null;
-      }
-      // Cylindrical / AIT with a non-default reference point (PV1_1, PV1_2): not handled.
-      if (num(header, "PV1_1") || num(header, "PV1_2") || num(header, "PV1_3") !== undefined) {
-        return null;
-      }
-      if (ptype === "CEA") {
-        ceaLambda = num(header, "PV2_1") ?? 1;
-        if (!(ceaLambda > 0 && ceaLambda <= 1)) {
-          return null;
-        }
       }
       if (suffix1 === "SIP") {
         sip = { a: readPoly(header, "A"), b: readPoly(header, "B"), ap: readPoly(header, "AP"), bp: readPoly(header, "BP") };
       }
       swapped = kind1 === "lat";
+      const lonAxis = swapped ? 2 : 1;
+      const latAxis = swapped ? 1 : 2;
       const lon0 = swapped ? crval2 : crval1;
       const lat0 = swapped ? crval1 : crval2;
-      const theta0 = ZENITHAL.indexOf(ptype) >= 0 ? 90 : 0;
-      phiP = num(header, "LONPOLE") ?? (lat0 >= theta0 ? 0 : 180);
-      const latpole = num(header, "LATPOLE") ?? 90;
-      const pole = nativePole(lon0, lat0, 0, theta0, phiP, latpole);
+
+      // TPV and TNX are TAN, ZPX is ZPN, with a distortion; their PV / WAT
+      // cards are the distortion's, not the projection's.
+      let base = ptype;
+      let pv: FixiWcsProjections.Params = (m) => num(header, "PV" + latAxis + "_" + m);
+      let refPv = true;
+      if (ptype === "TPV") {
+        base = "TAN";
+        pv = () => undefined;
+        refPv = false;
+        distortion = FixiWcsDistortions.tpv(header);
+      } else if (ptype === "TNX" || ptype === "ZPX") {
+        const d = FixiWcsDistortions.iraf(header, ptype);
+        if (d === "bad") {
+          return null;
+        }
+        distortion = d;
+        if (ptype === "TNX") {
+          base = "TAN";
+          pv = () => undefined;
+        } else {
+          base = "ZPN";
+          const projp = FixiWcsDistortions.watProjp(header);
+          pv = (m) => num(header, "PV" + latAxis + "_" + m) ?? projp[m];
+        }
+      }
+      if (distortion && swapped) {
+        return null;
+      }
+
+      // The reference point (PVj_1, PVj_2 of the longitude axis) and, in
+      // their absence, LONPOLE / LATPOLE given as PVj_3 / PVj_4.
+      const lonPv = (m: number) => refPv ? num(header, "PV" + lonAxis + "_" + m) : undefined;
+      proj = FixiWcsProjections.create(base, pv, lat0, lonPv(1), lonPv(2));
+      if (!proj) {
+        return null;
+      }
+      const theta0 = proj.theta0;
+      phiP = num(header, "LONPOLE") ?? lonPv(3) ?? (proj.phi0 + (lat0 >= theta0 ? 0 : 180));
+      const latpole = num(header, "LATPOLE") ?? lonPv(4) ?? 90;
+      const pole = nativePole(lon0, lat0, proj.phi0, theta0, phiP, latpole);
       if (!pole) {
         return null;
       }
@@ -808,8 +722,9 @@ namespace FixiWcsLite {
       alphaP,
       deltaP,
       phiP,
-      ceaLambda,
-      sip
+      proj,
+      sip,
+      distortion
     };
   }
 
@@ -833,13 +748,16 @@ namespace FixiWcsLite {
     }
     let ix = ctx.cd11 * u + ctx.cd12 * v;
     let iy = ctx.cd21 * u + ctx.cd22 * v;
-    if (!ctx.celestial) {
+    if (!ctx.celestial || !ctx.proj) {
       return [ctx.crval1 + ix, ctx.crval2 + iy];
+    }
+    if (ctx.distortion) {
+      [ix, iy] = ctx.distortion.apply(ix, iy);
     }
     if (ctx.swapped) {
       [ix, iy] = [iy, ix];
     }
-    const native = deproject(ctx, ix, iy);
+    const native = ctx.proj.inverse(ix, iy);
     return native ? nativeToCelestial(ctx, native[0], native[1]) : null;
   }
 
@@ -851,12 +769,22 @@ namespace FixiWcsLite {
       ix = lon - ctx.crval1;
       iy = lat - ctx.crval2;
     } else {
+      if (!ctx.proj) {
+        return null;
+      }
       const [phi, theta] = celestialToNative(ctx, lon, lat);
-      const plane = project(ctx, phi, theta);
+      const plane = ctx.proj.forward(phi, theta);
       if (!plane) {
         return null;
       }
       [ix, iy] = ctx.swapped ? [plane[1], plane[0]] : plane;
+      if (ctx.distortion) {
+        const d = ctx.distortion.invert(ix, iy);
+        if (!d) {
+          return null;
+        }
+        [ix, iy] = d;
+      }
     }
     const det = ctx.cd11 * ctx.cd22 - ctx.cd12 * ctx.cd21;
     const up = (ctx.cd22 * ix - ctx.cd12 * iy) / det;
@@ -902,6 +830,51 @@ namespace FixiWcsLite {
     }
 
     return a + " " + b + " " + sys;
+  }
+
+  /** A celestial WCS, for callers that want numbers rather than JS9's strings. */
+  export interface Celestial {
+    /** Projection code (TAN, ZPN, HPX…; TPV, TNX, ZPX for those distortions). */
+    projection: string;
+    /** SIP, TPV, TNX, ZPX, or null. */
+    distortion: string | null;
+    /** The header's frame and equinox; ICRS, FK5, FK4, galactic or ecliptic. */
+    frame: Frame;
+    equinox: number;
+    /** Pixel (FITS, 1-based) -> (longitude, latitude) in the header's frame, degrees; null off the projection. */
+    pixToWorld(x: number, y: number): [number, number] | null;
+    /** (longitude, latitude) in the header's frame -> pixel; null where the projection cannot show it. */
+    worldToPix(lon: number, lat: number): [number, number] | null;
+    /** (longitude, latitude) from the header's frame to another (null: FK4, which is not converted). */
+    convert(lon: number, lat: number, to: "ICRS" | "FK5" | "galactic" | "ecliptic"): [number, number] | null;
+    /** The linear part: CD matrix [CD1_1, CD1_2, CD2_1, CD2_2] (degrees per pixel), reference pixel and value. */
+    cd: [number, number, number, number];
+    crpix: [number, number];
+    crval: [number, number];
+  }
+
+  /**
+   * The celestial WCS of a header (keyword -> value, as parsed from the
+   * cards), or null when it has none fixi can read exactly.
+   */
+  export function celestial(header: Record<string, any>): Celestial | null {
+    const ctx = header && typeof header === "object" ? buildContext(header) : null;
+    if (!ctx || !ctx.celestial || !ctx.frame) {
+      return null;
+    }
+    const own = { frame: ctx.frame, equinox: ctx.equinox };
+    return {
+      projection: ctx.ptype,
+      distortion: ctx.distortion ? ctx.distortion.name : ctx.sip && (ctx.sip.a || ctx.sip.b) ? "SIP" : null,
+      frame: ctx.frame,
+      equinox: ctx.equinox,
+      pixToWorld: (x, y) => pixToNative(ctx, x, y),
+      worldToPix: (lon, lat) => nativeToPix(ctx, lon, lat),
+      convert: (lon, lat, to) => ctx.frame === "FK4" ? null : convert(lon, lat, own, { frame: to, equinox: 2000 }),
+      cd: [ctx.cd11, ctx.cd12, ctx.cd21, ctx.cd22],
+      crpix: [ctx.crpix1, ctx.crpix2],
+      crval: [ctx.crval1, ctx.crval2]
+    };
   }
 
   export function initwcs(headerText: any, _hlen?: number): number {

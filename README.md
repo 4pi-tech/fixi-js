@@ -59,6 +59,7 @@ for JS9 integration.
   (`ZQUANTIZ = 'NONE'`, `GZIP_COMPRESSED_DATA`) and `UNCOMPRESSED_DATA`
   tiles. Pixels match cfitsio bit for bit (`npm run test:crosscheck`).
 - gzip FITS payloads are decoded directly in `fixi-js`.
+- Unix `compress` (`.Z`) FITS payloads are decoded directly in `fixi-js` (pure TypeScript).
 - bzip2 FITS payloads support:
   - registered decoders via `Fixi.registerCompressionDecoder("bzip2", fn)` (browser/Node)
   - browser `DecompressionStream("bzip2")` when the runtime provides it
@@ -150,7 +151,7 @@ Global/browser object and CommonJS export: `Fixi`
   `doc.readTable(hdu)`, `doc.readColumn(hdu, column, options)`,
   `doc.close()`; results as from the functions below. Only the needed
   byte ranges are read (asynchronously, merged when close). XISF files are
-  read whole; gzip / bzip2 files are refused (inflate them first).
+  read whole; gzip / bzip2 / `.Z` files are refused (inflate them first).
 - `Fixi.writeFITS(hdus, { warnings })`: a FITS file as a `Uint8Array`.
   Each HDU is `{ header, data, shape, bitpix, scaling, blank, checksum }`;
   the first is the primary HDU (empty without `data`), the others image

@@ -1,8 +1,11 @@
-// wcs-lite against astropy (WCSLIB): pixel -> sky for every supported
-// projection, SIP, PC / CROTA2, swapped axes, a pole in the field; sky ->
-// pixel round trips; conversions between ICRS / FK5 / galactic / ecliptic;
-// and the headers that must get no WCS rather than wrong coordinates.
-// Reference values: test/data/wcs/astropy-cases.json.
+// wcs-lite against astropy (WCSLIB): pixel -> sky for every projection
+// (with PV parameters, a moved reference point, LONPOLE / LATPOLE), SIP,
+// TPV, PC / CROTA2, swapped axes, a pole in the field; sky -> pixel round
+// trips; conversions between ICRS / FK5 / galactic / ecliptic; IRAF's TNX
+// and ZPX; and the headers that must get no WCS rather than wrong
+// coordinates. Reference values: test/data/wcs/astropy-cases.json and
+// iraf-cases.json. Each projection alone is also checked against WCSLIB's
+// own routines, point by point, by test/wcs-projections.test.js.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -55,7 +58,8 @@ async function run() {
       assert.ok(separation([got.lon, got.lat], ref) < 0.01, `${c.name} (${x}, ${y}): ${out} vs ${ref}`);
       // Back to pixels from the exact sky position.
       const back = adapter.wcs2pix(wcs, ref[0], ref[1]).trim().split(/\s+/).map(Number);
-      const tolerance = c.header.AP_ORDER ? 0.05 : 1e-4; // AP / BP are an approximate inverse
+      // AP / BP, and CSC's inverse (a polynomial fit, as in WCSLIB), are approximate.
+      const tolerance = c.header.AP_ORDER ? 0.05 : /CSC/.test(c.header.CTYPE1) ? 0.01 : 1e-4;
       assert.ok(Math.hypot(back[0] - x, back[1] - y) < tolerance, `${c.name} (${x}, ${y}) round trip: ${back}`);
     });
 
@@ -66,8 +70,11 @@ async function run() {
     for (const [system, refs] of Object.entries(c.systems)) {
       assert.equal(adapter.wcssys(wcs, system), system, `${c.name}: switch to ${system}`);
       c.pix.forEach(([x, y], i) => {
+        if (!Number.isFinite(c.native[i][0])) {
+          return; // off the projection
+        }
         const got = parse(adapter.pix2wcs(wcs, x, y));
-        assert.equal(got.sys, system);
+        assert.equal(got.sys, system, `${c.name} in ${system} (${x}, ${y})`);
         assert.ok(separation([got.lon, got.lat], refs[i]) < 0.1, `${c.name} in ${system} (${x}, ${y}): ${got.lon} ${got.lat} vs ${refs[i]}`);
         const back = adapter.wcs2pix(wcs, refs[i][0], refs[i][1]).trim().split(/\s+/).map(Number);
         assert.ok(Math.hypot(back[0] - x, back[1] - y) * arcsecPerPixel < 0.1, `${c.name} from ${system} (${x}, ${y}): ${back}`);
@@ -76,6 +83,30 @@ async function run() {
     }
     adapter.freewcs(wcs);
   }
+
+  // IRAF's TNX and ZPX, against an independent evaluation (iraf-cases.json):
+  // WCSLIB and AST do not apply them, so that is the reference.
+  const iraf = JSON.parse(fs.readFileSync(path.join(__dirname, "data", "wcs", "iraf-cases.json"), "utf8")).cases;
+  for (const c of iraf) {
+    const wcs = adapter.initwcs(headerText(c.header), 0);
+    assert.ok(wcs > 0, `${c.name}: initwcs`);
+    adapter.wcsunits(wcs, "degrees");
+    assert.equal(JSON.parse(adapter.wcsinfo(wcs)).ptype, c.header.CTYPE1.slice(5, 8));
+    c.pix.forEach(([x, y], i) => {
+      const got = parse(adapter.pix2wcs(wcs, x, y));
+      assert.ok(separation([got.lon, got.lat], c.native[i]) < 0.01, `${c.name} (${x}, ${y}): ${got.lon} ${got.lat} vs ${c.native[i]}`);
+      const back = adapter.wcs2pix(wcs, c.native[i][0], c.native[i][1]).trim().split(/\s+/).map(Number);
+      assert.ok(Math.hypot(back[0] - x, back[1] - y) < 1e-4, `${c.name} (${x}, ${y}) round trip: ${back}`);
+    });
+    adapter.freewcs(wcs);
+  }
+  // Without its corrections a TNX header is plain TAN; with unreadable ones, no WCS.
+  const tnx = { ...iraf[0].header };
+  for (const k of Object.keys(tnx)) {
+    if (/^WAT[12]_/.test(k)) delete tnx[k];
+  }
+  assert.ok(adapter.initwcs(headerText(tnx), 0) > 0, "TNX without lngcor / latcor");
+  assert.equal(adapter.initwcs(headerText({ ...tnx, WAT1_001: 'wtype=tnx axtype=ra lngcor = "2. 4. 4. 2. 0 0 0 0 1"' }), 0), 0, "TNX with a broken surface");
 
   // Native systems from the header.
   const sysOf = (name) => {
@@ -114,7 +145,7 @@ async function run() {
     assert.equal(adapter.initwcs(headerText(header), 0), 0, `refused: ${header.CTYPE1} / ${header.CTYPE2}`);
   }
 
-  console.log(`wcs tests passed (${cases.length} astropy cases, ${refused.length} refused headers)`);
+  console.log(`wcs tests passed (${cases.length} astropy cases, ${iraf.length} IRAF cases, ${refused.length} refused headers)`);
 }
 
 run().catch((err) => {

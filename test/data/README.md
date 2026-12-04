@@ -27,9 +27,16 @@ All fixtures were copied from local source files under:
 | `fits/blank-i16.fits` | fits | 11520 | `bfcbca1fd8012e776437077c666dc2bb6b52193f013e7cfdc1af74b412c2c53c` |
 | `compressed/V10320.fits.gz` | gzip | 7503 | `3a1617398519f5c5c5f5f93172ef75cacfcd0cf9a0f9e36daedd1be2c642b380` |
 | `compressed/W10320.fits.bz2` | bzip2 | 7816 | `3874ae271ca2d1cdb85d1f5310c6a0d774403c2b11e5efc8c3f89e5e65598ccd` |
+| `compressed/X10320.fits.Z` | compress | 9684 | `1d1b7cc8a1c85e58468794d1afad9c03a0edae11468af23b5089216d9f00466f` |
 | `xisf/MasterDark480s2x2.xisf` | xisf | 16961792 | `73bb5e0e4090f889b57635c7eaa9fbd0987b6950308e096cb1166464fd089d03` |
 
 ## Generated fixtures
+
+- `compressed/X10320.fits.Z`: `fits/U10320.fits` through macOS `compress`
+  (`compress -c test/data/fits/U10320.fits > test/data/compressed/X10320.fits.Z`).
+- `wcs/astropy-cases.json`, `wcs/projection-cases.json`, `wcs/iraf-cases.json`:
+  reference coordinates from astropy 8 (WCSLIB 8.6), by the scripts named
+  in their headers (`uv run --with astropy --with numpy python …`).
 
 - `fits/bayer-rggb.fits`: synthetic raw colour frame, 64x48 unsigned
   16-bit, `BAYERPAT = 'RGGB'`, `ROWORDER = 'BOTTOM-UP'` and a TAN WCS. Each

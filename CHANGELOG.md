@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.25.0
+
+Every projection JS9 and DS9 read, their distortions, and `.Z` files
+(spec 13).
+
+- All the projections of FITS WCS paper II and HEALPix, as WCSLIB: AZP,
+  SZP, TAN, STG, SIN (generalised), NCP, ARC, ZPN, ZEA, AIR, CYP, CEA, CAR,
+  MER, SFL / GLS, PAR, MOL, AIT, COP, COE, COD, COO, BON, PCO, TSC, CSC,
+  QSC, HPX, XPH, with their PV parameters and WCSLIB's bounds; a moved
+  reference point (`PVj_1`, `PVj_2`), `PVj_3` / `PVj_4`. Checked against
+  WCSLIB's own routines point by point (`test/wcs-projections.test.js`).
+- Distortions: SIP with any projection, TPV, IRAF's TNX and ZPX (WAT
+  cards).
+- Latitudes near the reference point of a zenithal projection are exact
+  (atan2 instead of asin: ~1e-8° before).
+- `Fixi.wcs.celestial(header)`: the celestial WCS as numbers, for callers
+  outside JS9; `Fixi.wcs.projections`.
+- Unix `compress` (`.Z`, magic `1F 9D`) is read like gzip and bzip2;
+  `Fixi.open` refuses it (no partial reads).
+
 ## 0.24.1
 
 `Fixi.init` works in a Web Worker. Without a `document` the loader took the
