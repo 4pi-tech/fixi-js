@@ -4,6 +4,7 @@ version = "0.26.0"
 description = "WASM binding of the fixi crate: handle-based C ABI, JSON serialisation."
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [lib]
 # Keeps the artifact name consumers reference: fixi_core.wasm.

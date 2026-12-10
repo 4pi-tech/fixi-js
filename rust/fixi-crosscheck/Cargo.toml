@@ -4,6 +4,7 @@ version = "0.0.0"
 description = "Native cross-check of fixi against cfitsio (via the fitsio crate). Needs libcfitsio."
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [lib]
 path = "src/lib.rs"

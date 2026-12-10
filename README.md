@@ -260,6 +260,11 @@ This package is configured for restricted publishing under `@onekiloparsec`.
 - FITS standard material: https://fits.gsfc.nasa.gov
 - XISF specification: https://pixinsight.com/doc/docs/XISF-1.0-spec/XISF-1.0-spec.html
 
+## Licence
+
+MIT, Copyright (c) 2026 4Pi Technologies. See [LICENSE](LICENSE). The code
+translated from cfitsio, listed below, stays under cfitsio's own notice.
+
 ## Third-party code
 
 Translated from cfitsio, in `rust/fixi/src/fits/tiled/`:
