@@ -8,7 +8,9 @@ on:
 
 permissions:
   contents: read
-  packages: write
+  # npm trusted publishing: npm exchanges the workflow's OIDC token for a
+  # short-lived publish token. No NPM_TOKEN secret.
+  id-token: write
 
 jobs:
   publish:
@@ -22,8 +24,12 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: "24"
-          registry-url: https://npm.pkg.github.com
-          scope: "@onekiloparsec"
+          registry-url: https://registry.npmjs.org
+          scope: "@4pi-tech"
+
+      # Trusted publishing needs npm 11.5.1 or later.
+      - name: Update npm
+        run: npm install -g npm@latest
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -38,5 +44,3 @@ jobs:
 
       - name: Publish Package
         run: npm publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

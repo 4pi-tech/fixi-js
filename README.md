@@ -249,11 +249,14 @@ npm run test:crosscheck
 
 ## Publishing
 
-This package is configured for restricted publishing under `@onekiloparsec`.
+Published publicly as `@4pi-tech/fixi-js` on npmjs.com.
 
 - workflow: `.github/workflows/publish.yml`
 - trigger: git tags matching `v*`
-- registry: GitHub Packages (`https://npm.pkg.github.com`)
+- registry: npmjs.com (`https://registry.npmjs.org`), through npm trusted
+  publishing (GitHub OIDC): no token is stored. The trusted publisher is set
+  in the package settings on npmjs.com (`4pi-tech` / `fixi-js` /
+  `publish.yml`).
 
 ## References
 
